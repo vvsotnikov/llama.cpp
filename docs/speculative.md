@@ -506,6 +506,12 @@ and target times in microseconds. `LLAMA_SPEC_ROUTER_TRACE=1` with `-lv 4` reads
 expert IDs on single-sequence verification batches of up to 32 rows. Layer -1 is the preview.
 Expert tracing synchronizes the backend and affects timings.
 
+For the RadixArk Qwen4-35B-A3B DFlash2 draft, this branch also offers
+`LLAMA_QWEN4_DFLASH_NEXT_LAYER_MIX=1`. Its target feature at a requested layer is the input produced by
+that layer's attention mixer. The default uses the mean of the hyper-connection streams. Compare the
+two with the same draft file, seed, sampling policy and verification width. This switch applies to
+layer-input feature exports on Qwen4-35B-A3B.
+
 ## Statistics
 Each speculative decoding implementation prints statistics.
 
