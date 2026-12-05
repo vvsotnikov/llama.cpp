@@ -1,3 +1,4 @@
+#include "server-router-tuner.h"
 #include "server-context.h"
 #include <atomic>
 #include <thread>
@@ -305,6 +306,11 @@ struct server_slot {
     common_speculative * spec;
 
     llama_tokens spec_draft;
+    llama_token router_terminal = LLAMA_TOKEN_NULL;
+    std::optional<RouterCutTuner::Choice> router_choice;
+    int64_t router_start = 0;
+    int32_t router_kv = 0;
+    uint32_t router_proposed = 0;
 
     // draft candidates per token in spec_draft; only draft-simple and draft-mtp fill it
     std::vector<std::vector<llama_token_data>> spec_draft_q;
@@ -442,6 +448,9 @@ struct server_slot {
         SLT_DBG(*this, "%s", "\n");
 
         spec_is_replay = false;
+        router_terminal = LLAMA_TOKEN_NULL;
+        router_choice.reset();
+        router_start = 0;
 
         last_nl_pos    = 0;
         generated      = {};
@@ -632,7 +641,7 @@ struct server_slot {
         bool add_ok = true;
         // the audio stream has no token before the first step, track the position with a dummy token
         const llama_token tok_track = sampled == LLAMA_TOKEN_NULL ? 0 : sampled;
-        if (spec_draft.empty()) {
+        if (spec_draft.empty() && router_terminal == LLAMA_TOKEN_NULL) {
             // no speculative decoding
             i_batch = batch.size();
 
@@ -1141,6 +1150,8 @@ private:
     std::vector<server_slot> slots;
 
     int router_expert_budget = 0;
+    std::string router_live;
+    RouterCutTuner router_tuner;
     bool router_timing = false;
     int trace = 0;        // env: LLAMA_TRACE
     int slots_debug = 0;  // env: LLAMA_SERVER_SLOTS_DEBUG
@@ -1248,6 +1259,11 @@ private:
         params_base = params;
         if (const char * value = getenv("LLAMA_SPEC_ROUTER_TIMING")) {
             router_timing = atoi(value) != 0;
+        }
+        if (const char * value = std::getenv("LLAMA_SPEC_ROUTER_LIVE")) {
+            router_live = value;
+            if (router_live != "auto" && router_live.compare(0, 5, "rows=") && router_live.compare(0, 9, "marginal="))
+                throw std::invalid_argument("router live expects auto, rows=N or marginal=N");
         }
         if (const char * value = getenv("LLAMA_SPEC_ROUTER_EXPERT_BUDGET")) {
             router_expert_budget = atoi(value);
@@ -3873,6 +3889,9 @@ private:
 
                     // stale candidates: a replay never reads them, a new draft refills them
                     slot.spec_draft_q.clear();
+                    slot.router_terminal = LLAMA_TOKEN_NULL;
+                    slot.router_choice.reset();
+                    slot.router_start = 0;
 
                     if (!slot.spec_draft.empty()) {
                         // we have a previous (partial) draft to reuse
@@ -3915,6 +3934,9 @@ private:
 
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
+            if (!router_live.empty() && slots.size() == 1) {
+                drafting.front()->router_start = ggml_time_us();
+            }
             queue_tasks.yield_to_queue([&]() {
                 const int64_t start = router_timing ? ggml_time_us() : 0;
                 common_speculative_draft(spec.get());
@@ -3930,7 +3952,9 @@ private:
             auto & ckpt  = slot.spec_ckpt;
 
             slot.stats.n_draft_tokens += draft.size();
-            if (router_expert_budget > 0 && draft.size() > 1) {
+            const bool live = slot.router_start && !draft.empty() && !slot.spec_is_replay &&
+                common_speculative_get_synth_probs(spec.get()).empty();
+            if ((router_expert_budget > 0 && draft.size() > 1) || live) {
                 common_batch probe(ctx_tgt);
                 llama_pos pos = slot.prompt.tokens.pos_next();
                 probe.add(slot.sampled, pos++, slot.id, false);
@@ -3938,7 +3962,31 @@ private:
                     probe.add(token, pos++, slot.id, false);
                 }
                 const int64_t start = router_timing ? ggml_time_us() : 0;
-                const size_t keep = llama_router_verify_prefix(ctx_tgt, probe.get(), router_expert_budget);
+                size_t keep = draft.size();
+                if (live) {
+                    const uint32_t top_k = llama_model_n_expert_used(llama_get_model(ctx_tgt));
+                    slot.router_proposed = draft.size() + 1;
+                    slot.router_kv = slot.prompt.tokens.pos_next();
+                    uint32_t marginal = top_k, cap = slot.router_proposed;
+                    bool bypass = false;
+                    if (router_live == "auto") {
+                        slot.router_choice = router_tuner.choose(slot.router_kv, cap, top_k);
+                        const uint32_t arm = slot.router_choice->arm;
+                        bypass = arm == 0;
+                        if (arm && arm <= top_k) marginal = arm - 1;
+                        else if (arm > top_k) cap = arm - top_k;
+                    } else if (router_live.compare(0, 5, "rows=") == 0) {
+                        cap = std::stoul(router_live.substr(5));
+                        if (!cap) throw std::invalid_argument("rows must be positive");
+                    } else {
+                        marginal = std::stoul(router_live.substr(9));
+                        if (marginal > top_k) throw std::invalid_argument("marginal exceeds expert top-k");
+                    }
+                    if (!bypass) keep = llama_router_verify_live(ctx_tgt, probe.get(), marginal, cap);
+                    if (keep < draft.size()) slot.router_terminal = draft[keep];
+                } else {
+                    keep = llama_router_verify_prefix(ctx_tgt, probe.get(), router_expert_budget);
+                }
                 if (router_timing) {
                     SLT_INF(slot, "router_timing probe_us=%" PRId64 " keep=%zu proposed=%zu\n",
                             ggml_time_us() - start, keep, draft.size());
@@ -3948,7 +3996,7 @@ private:
                 }
                 draft.resize(keep);
                 if (!slot.spec_draft_q.empty()) {
-                    slot.spec_draft_q.resize(keep);
+                    slot.spec_draft_q.resize(keep + (slot.router_terminal != LLAMA_TOKEN_NULL));
                 }
             }
 
@@ -4876,7 +4924,7 @@ private:
                 return;
             }
 
-            if (slot.can_speculate() && !slot.spec_draft.empty()) {
+            if (slot.can_speculate() && (!slot.spec_draft.empty() || slot.router_terminal != LLAMA_TOKEN_NULL)) {
                 return; // sample using speculative decoding
             }
 
@@ -4930,14 +4978,15 @@ private:
         // speculative decoding - main model sample and accept
         iterate(slots, [&](server_slot & slot) {
             if (slot.state != SLOT_STATE_GENERATING || !slot.can_speculate() ||
-                    slot.spec_draft.empty() || slot.spec_i_batch.empty()) {
+                    (slot.spec_draft.empty() && slot.router_terminal == LLAMA_TOKEN_NULL) || slot.spec_i_batch.empty()) {
                 return;
             }
 
             // save the original draft size
             const size_t n_draft = slot.spec_draft.size();
 
-            GGML_ASSERT(n_draft > 0);
+            const bool terminal = slot.router_terminal != LLAMA_TOKEN_NULL;
+            GGML_ASSERT(n_draft > 0 || terminal);
 
             // batch indices of the draft tokens, used to get the token probabilities below
             auto spec_i_batch = std::move(slot.spec_i_batch);
@@ -4947,7 +4996,7 @@ private:
                 common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
 
                 GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
-                GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
+                GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size() + terminal));
                 const auto & synth_probs = common_speculative_get_synth_probs(spec.get());
 
                 // drafters that fill no distribution fall back here
@@ -4962,11 +5011,15 @@ private:
                 } else if (slot.spec_is_replay) {
                     accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
                 } else if (use_rejection) {
-                    accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q);
+                    if (terminal) slot.spec_draft.push_back(slot.router_terminal);
+                    accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch,
+                            slot.spec_draft, slot.spec_draft_q, false, terminal);
+                    if (terminal) slot.spec_draft.pop_back();
                 } else {
                     accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
                 }
 
+                slot.router_terminal = LLAMA_TOKEN_NULL;
                 GGML_ASSERT(accepted.size() >= 1);
 
                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
@@ -5023,6 +5076,14 @@ private:
             }
             slot.spec_is_replay = false;
 
+            if (slot.router_start) {
+                const auto us = ggml_time_us() - slot.router_start;
+                if (slot.router_choice) router_tuner.observe(*slot.router_choice, ids.size(), us * 1e-6);
+                SLT_INF(slot, "router_live kv=%d arm=%d proposed=%u rows=%zu committed=%zu wall_us=%" PRId64 "\n",
+                        slot.router_kv, slot.router_choice ? int(slot.router_choice->arm) : -1,
+                        slot.router_proposed, n_draft + 1, ids.size(), us);
+                slot.router_start = 0;
+            }
             slot.stats.update_gen_last();
 
             // update how many tokens out of those tested were accepted

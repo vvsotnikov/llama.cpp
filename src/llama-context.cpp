@@ -776,6 +776,9 @@ void llama_context::sched_reserve() {
     }
 
     sched_need_reserve = false;
+    synchronize();
+    router_pending.clear();
+    ++router_epoch;
     router_sched.reset();
     router_graph.reset();
 
@@ -1849,7 +1852,17 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
-    const auto gparams = graph_params(res, ubatch, mctx, gtype);
+    auto gparams = graph_params(res, ubatch, mctx, gtype);
+    if (!router_pending.empty()) {
+        if (gtype == LLM_GRAPH_TYPE_DEFAULT && router_graph && ubatch.token && ubatch.pos &&
+                ubatch.n_seqs_unq == 1 && ubatch.seq_id_unq[0] == router_seq &&
+                ubatch.n_tokens == router_pending.size() && ubatch.pos[0] == router_pos &&
+                std::equal(router_pending.begin(), router_pending.end(), ubatch.token)) {
+            gparams.router_source = router_graph.get();
+            gparams.router_epoch = router_epoch;
+        }
+        router_pending.clear();
+    }
 
     if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
@@ -5247,9 +5260,12 @@ void llama_opt_epoch(
         callback_eval);
 }
 
-int llama_context::router_verify_prefix(const llama_batch_ext & batch, int budget) {
+int llama_context::router_verify_prefix(const llama_batch_ext & batch, int budget, bool live, int row_limit) {
+    router_pending.clear();
     const int width = (int) batch.tokens.size() - 1;
-    if (width <= 1 || budget <= 0 || batch.tokens.size() > cparams.n_ubatch ||
+    if (width <= 0 || (!live && budget <= 0) || (live && (budget < 0 || row_limit < 1 ||
+            !cparams.rs_replay || width > (int) cparams.n_rs_seq ||
+            (!cparams.embeddings_layer_inp.empty() && cparams.embeddings_layer_inp[0]))) || batch.tokens.size() > cparams.n_ubatch ||
             model.arch != LLM_ARCH_QWEN4EXP || cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT ||
             !model.hparams.is_recr(0) || model.hparams.is_ple(0) || !model.layers[0].ffn_gate_inp ||
             model.hparams.n_expert == 0 ||
@@ -5285,12 +5301,13 @@ int llama_context::router_verify_prefix(const llama_batch_ext & batch, int budge
     if (fresh) {
         router_graph = std::make_unique<llm_graph_result>(GGML_DEFAULT_GRAPH_SIZE);
     }
-    auto params = graph_params(router_graph.get(), ub, &preview, LLM_GRAPH_TYPE_ROUTER_PROBE);
+    auto params = graph_params(router_graph.get(), ub, &preview, live ? LLM_GRAPH_TYPE_ROUTER_BOUNDARY : LLM_GRAPH_TYPE_ROUTER_PROBE);
     params.sched = router_sched.get();
     params.n_outputs = 0;
     params.samplers.clear();
     params.cb = nullptr;
     if (fresh || !router_graph->can_reuse(params)) {
+        ++router_epoch;
         ggml_backend_sched_reset(router_sched.get());
         router_graph->reset();
         auto * gf = model.build_graph(params);
@@ -5318,6 +5335,23 @@ int llama_context::router_verify_prefix(const llama_batch_ext & batch, int budge
     }
 
     std::vector<bool> seen(model.hparams.n_expert, false);
+    if (live) {
+        const int offered = std::min(width + 1, row_limit);
+        int keep = offered;
+        for (int row = 0; row < offered; ++row) {
+            int extra = 0;
+            for (int k = 0; k < ids->ne[0]; ++k) {
+                const auto id = routes[row * ids->ne[0] + k];
+                GGML_ASSERT(id >= 0 && size_t(id) < seen.size());
+                if (!seen[id]) { ++extra; seen[id] = true; }
+            }
+            if (row && extra > budget) { keep = row; break; }
+        }
+        router_pending.assign(ub.token, ub.token + keep);
+        router_pos = ub.pos[0];
+        router_seq = seq;
+        return keep - 1;
+    }
     int count = 0;
     for (int row = 0; row < width; ++row) {
         for (int k = 0; k < ids->ne[0]; ++k) {
@@ -5334,6 +5368,10 @@ int llama_context::router_verify_prefix(const llama_batch_ext & batch, int budge
         }
     }
     return width;
+}
+
+int32_t llama_router_verify_live(llama_context * ctx, const llama_batch_ext * batch, int32_t marginal, int32_t row_limit) {
+    return ctx->router_verify_prefix(*batch, marginal, true, row_limit);
 }
 
 int32_t llama_router_verify_prefix(llama_context * ctx, const llama_batch_ext * batch, int32_t budget) {

@@ -464,7 +464,9 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
 
     GGML_ASSERT(hparams.n_embd_head_v() == hparams.n_embd_head_k());
 
-    const bool probe = params.gtype == LLM_GRAPH_TYPE_ROUTER_PROBE;
+    const bool stage = params.gtype == LLM_GRAPH_TYPE_ROUTER_BOUNDARY;
+    res->stage_router = stage;
+    const bool probe = stage || params.gtype == LLM_GRAPH_TYPE_ROUTER_PROBE;
     const char * mix_env = std::getenv("LLAMA_QWEN4_DFLASH_NEXT_LAYER_MIX");
     const bool capture_mix = model.type == LLM_TYPE_35B_A3B && mix_env && std::atoi(mix_env) != 0;
     auto * inp = probe ? nullptr : build_inp_mem_hybrid();
@@ -510,6 +512,61 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     ggml_build_forward_expand(gf, res_hc);
 
     for (int il = 0; il < n_layer; ++il) {
+        if (il == 0 && params.router_source) {
+            // Alias stage outputs on their original backend. Stage storage is
+            // pinned until the next decode fence. The first rows are packed.
+            const auto leaf = [&](const char * name, int axis = -1, int64_t count = 0) {
+                auto * src = params.router_source->router_boundary.at(name);
+                GGML_ASSERT(src->buffer && src->data && ggml_is_contiguous(src));
+                int64_t ne[4];
+                std::copy(src->ne, src->ne + 4, ne);
+                if (axis >= 0) {
+                    GGML_ASSERT(count <= ne[axis]);
+                    for (int d = axis + 1; d < 4; ++d) GGML_ASSERT(ne[d] == 1);
+                    ne[axis] = count;
+                }
+                auto * t = ggml_new_tensor(ctx0, src->type, 4, ne);
+                t->buffer = src->buffer;
+                t->data = src->data;
+                ggml_set_name(t, name);
+                return t;
+            };
+            const auto * mr = rs->mctx;
+            const auto head = mr->get_head();
+            const auto n_conv = hparams.ssm_d_conv - 1;
+            const int64_t pending = cparams.n_rs_seq + 1;
+            auto * k = leaf("k", 2, n_tokens);
+            auto * v = leaf("v", 2, n_tokens);
+            auto * g = leaf("g", 2, n_tokens);
+            auto * b = leaf("b", 2, n_tokens);
+            auto * state = leaf("state");
+            auto * conv = leaf("conv", 1, n_conv + n_tokens);
+            auto * rs_conv = mr->get_r_l(0);
+            auto * rs_state = mr->get_s_l(0);
+            auto store = [&](ggml_tensor * data, ggml_tensor * pool, size_t offset = 0) {
+                auto * dst = ggml_view_1d(ctx0, pool, ggml_nelements(data), head * pool->nb[1] + offset);
+                ggml_build_forward_expand(gf, ggml_cpy(ctx0, data, dst));
+            };
+            if (n_tokens == 1) {
+                // A one-row ubatch commits the anchor immediately. Its final
+                // state is independent of q, so k supplies the unused query.
+                state = build_delta_net(k, k, v, g, b, ggml_reshape_4d(ctx0, state, v->ne[0], v->ne[0], v->ne[1], 1)).second;
+                conv = ggml_view_2d(ctx0, conv, conv->ne[0], n_conv, conv->nb[1], conv->nb[1]);
+            } else {
+                store(k, mr->get_spk_l(0));
+                store(v, mr->get_spv_l(0));
+                store(g, mr->get_spgb_l(0));
+                store(b, mr->get_spgb_l(0), pending*g->nb[2]);
+            }
+            store(conv, rs_conv);
+            store(state, rs_state);
+            auto * logits = leaf("logits", 1, n_tokens);
+            auto * ids = leaf("ids", 1, n_tokens);
+            auto * ffn = build_layer_ffn(leaf("mixed", 1, n_tokens), 0, logits, ids);
+            auto * inject = params.router_source->router_boundary.count("inject") ? leaf("inject", 1, n_tokens) : nullptr;
+            res_hc = build_cvec(build_hc_combine(leaf("residual", 2, n_tokens), ffn, inject, 0), 0);
+            continue;
+        }
         const bool capture = !probe && (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il];
         if (capture && !capture_mix) {
             res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
@@ -566,11 +623,20 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
 
         if (probe) {
             // Keep only router dependencies. Conv and GDN stores are separate graph roots.
-            ggml_tensor * probs = ggml_soft_max(ctx0, build_lora_mm(model.layers[il].ffn_gate_inp, cur));
+            ggml_tensor * logits = build_lora_mm(model.layers[il].ffn_gate_inp, cur);
+            ggml_tensor * probs = ggml_soft_max(ctx0, logits);
             auto * ids = ggml_cont(ctx0, ggml_argsort_top_k(ctx0, probs, n_expert_used));
             ggml_set_name(ids, "router_probe_ids");
             ggml_set_output(ids);
             ggml_graph_clear(gf);
+            if (stage) {
+                res->save_router_tensor(ctx0, "logits", logits);
+                res->save_router_tensor(ctx0, "mixed", cur);
+                res->save_router_tensor(ctx0, "residual", res_hc);
+                res->save_router_tensor(ctx0, "inject", ffn_mix.inject);
+                res->router_boundary["ids"] = ids;
+                for (auto & item : res->router_boundary) ggml_build_forward_expand(gf, item.second);
+            }
             ggml_build_forward_expand(gf, ids);
             return;
         }
@@ -1249,7 +1315,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     return cur;
 }
 
-ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, const int il) {
+ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, const int il, ggml_tensor * router_logits, ggml_tensor * router_ids) {
     if (model.layers[il].ffn_gate_inp == nullptr) {
         cur = build_ffn(cur,
             model.layers[il].ffn_up,   NULL,
@@ -1272,7 +1338,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
             LLM_FFN_SILU, true,
             hparams.expert_weights_scale,
             LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
-            nullptr, model.layers[il].ffn_gate_up_exps);
+            router_logits, model.layers[il].ffn_gate_up_exps, router_ids);
     cb(moe_out, "ffn_moe_out", il);
 
     // shared experts, as in the Qwen3Next reference

@@ -3656,7 +3656,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
 ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
     std::unique_ptr<llm_graph_context> llm = build_arch_graph(params);
 
-    if (params.gtype == LLM_GRAPH_TYPE_ROUTER_PROBE) {
+    if (params.gtype == LLM_GRAPH_TYPE_ROUTER_PROBE || params.gtype == LLM_GRAPH_TYPE_ROUTER_BOUNDARY) {
         return llm->res->get_gf();
     }
 
@@ -4175,6 +4175,10 @@ bool llama_model_is_diffusion(const llama_model * model) {
 
 const std::vector<std::pair<std::string, ggml_tensor *>> & llama_internal_get_tensor_map(const llama_model * model) {
     return model->tensors_by_name;
+}
+
+int32_t llama_model_n_expert_used(const struct llama_model * model) {
+    return model->hparams.n_expert_used();
 }
 
 int32_t llama_model_n_expert(const struct llama_model * model) {

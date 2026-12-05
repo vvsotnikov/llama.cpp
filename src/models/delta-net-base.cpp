@@ -180,6 +180,7 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
     // (built channels first, a transposed concat is much slower than a concat and a transpose)
     ggml_tensor * cols = ggml_concat(ctx0, ggml_get_rows(ctx0, hist, win_cols), x, 1);
 
+    if (res->stage_router && il == 0) res->save_router_tensor(ctx0, "conv", cols);
     ggml_tensor * conv_input = ggml_cont(ctx0, ggml_transpose(ctx0, cols));
     cb(conv_input, "conv_input", il);
 
@@ -279,6 +280,13 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
             ggml_row_size(result->type, S_v*H_v*n_seq_tokens*n_seqs));
     ggml_build_forward_expand(gf, ggml_cpy(ctx0, new_state, state_dst));
 
+    if (res->stage_router && il == 0) {
+        res->save_router_tensor(ctx0, "state", new_state);
+        res->save_router_tensor(ctx0, "k", k);
+        res->save_router_tensor(ctx0, "v", v);
+        res->save_router_tensor(ctx0, "g", g);
+        res->save_router_tensor(ctx0, "b", b);
+    }
     store_inputs();
 
     return output;

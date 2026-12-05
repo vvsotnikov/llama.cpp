@@ -46,6 +46,7 @@ enum llm_graph_type {
     LLM_GRAPH_TYPE_DECODER,
     LLM_GRAPH_TYPE_DECODER_MTP,
     LLM_GRAPH_TYPE_ROUTER_PROBE,
+    LLM_GRAPH_TYPE_ROUTER_BOUNDARY,
 };
 
 enum llm_fused_op {
@@ -922,6 +923,9 @@ struct llm_graph_params {
 
     llm_graph_result * res;
 
+    const llm_graph_result * router_source = nullptr;
+    uint64_t router_epoch = 0;
+
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
     bool allow_reuse(const llm_graph_params & other) const {
@@ -996,7 +1000,7 @@ struct llm_graph_params {
             h_nextn_dev   == other.h_nextn_dev   &&
             h_nextn_src   == other.h_nextn_src   &&
             model == other.model &&
-            gtype == other.gtype &&
+            gtype == other.gtype && router_source == other.router_source && router_epoch == other.router_epoch &&
             cvec  == other.cvec  &&
             loras == other.loras &&
             cross == other.cross;
@@ -1055,6 +1059,10 @@ public:
 
     void set_params(const llm_graph_params & params);
 
+    // Owned, dense stage outputs consumed by a kept-width continuation.
+    std::map<std::string, ggml_tensor *> router_boundary;
+    bool stage_router = false;
+    void save_router_tensor(ggml_context * ctx, const char * name, ggml_tensor * src);
     // important graph nodes
     ggml_tensor * t_inp_tokens  = nullptr;
     ggml_tensor * t_inp_embd    = nullptr; // [n_embd_inp, n_tokens]

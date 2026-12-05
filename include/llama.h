@@ -1106,6 +1106,10 @@ extern "C" {
 
     // Experimental Qwen4 verifier. The batch is [anchor, draft...], one sequence.
     // Returns the number of draft tokens to verify. Unsupported inputs keep the full width.
+    // Stage layer zero once. Returns the number of draft inputs retained after
+    // the anchor. The next matching target batch resumes at its first FFN.
+    LLAMA_API int32_t llama_router_verify_live(struct llama_context * ctx, const struct llama_batch_ext * batch,
+                                               int32_t marginal_limit, int32_t row_limit);
     LLAMA_API int32_t llama_router_verify_prefix(struct llama_context * ctx, const struct llama_batch_ext * batch, int32_t budget);
 
     // TODO: implement get_embeddings() and get_logits() for llama_batch_ext

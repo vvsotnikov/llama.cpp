@@ -1618,7 +1618,16 @@ void llm_graph_result::set_max_nodes(int64_t max_nodes) {
     this->max_nodes = max_nodes;
 }
 
+void llm_graph_result::save_router_tensor(ggml_context * ctx, const char * name, ggml_tensor * src) {
+    if (!src) return;
+    auto * t = ggml_cont(ctx, src);
+    ggml_set_output(t);
+    router_boundary[name] = t;
+}
+
 void llm_graph_result::reset() {
+    router_boundary.clear();
+    stage_router = false;
     t_inp_tokens  = nullptr;
     t_inp_embd    = nullptr;
     t_logits      = nullptr;
