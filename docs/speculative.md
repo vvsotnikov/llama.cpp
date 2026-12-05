@@ -508,7 +508,7 @@ Set `LLAMA_SPEC_ROUTER_LIVE` on a server with `-np 1` and `--spec-type draft-mtp
 
 The learner starts fresh at model load. It keeps separate statistics for the occupied
 position's power-of-two bucket and block width. Its reward is completed tokens per
-wall-clock second from drafting through verification. It begins with native verification,
+wall-clock second from draft preparation through verification, state commit and token processing. It begins with native verification,
 explores each arm three times, then continues exploring on one in sixteen choices.
 A model or quantization change requires its own observations. Enable
 `LLAMA_SPEC_ROUTER_RECORD=1` to capture offered token IDs for diagnostic replay.

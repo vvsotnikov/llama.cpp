@@ -3921,6 +3921,9 @@ private:
                     } else {
                         GGML_ASSERT(slot.spec_i_batch.empty());
 
+                        if (!router_live.empty() && slots.size() == 1) {
+                            slot.router_start = ggml_time_us();
+                        }
                         slot.spec_ckpt.update_pos(
                                 slot.prompt.n_tokens(),
                                 llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id),
@@ -3966,9 +3969,6 @@ private:
 
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
-            if (!router_live.empty() && slots.size() == 1) {
-                drafting.front()->router_start = ggml_time_us();
-            }
             queue_tasks.yield_to_queue([&]() {
                 const int64_t start = router_timing ? ggml_time_us() : 0;
                 common_speculative_draft(spec.get());
@@ -5114,14 +5114,6 @@ private:
             }
             slot.spec_is_replay = false;
 
-            if (slot.router_start) {
-                const auto us = ggml_time_us() - slot.router_start;
-                if (slot.router_choice) router_tuner.observe(*slot.router_choice, ids.size(), us * 1e-6);
-                SLT_INF(slot, "router_live kv=%d arm=%d proposed=%u rows=%zu committed=%zu wall_us=%" PRId64 "\n",
-                        slot.router_kv, slot.router_choice ? int(slot.router_choice->arm) : -1,
-                        slot.router_proposed, n_draft + 1, ids.size(), us);
-                slot.router_start = 0;
-            }
             slot.stats.update_gen_last();
 
             // update how many tokens out of those tested were accepted
@@ -5145,6 +5137,15 @@ private:
 
             slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
 
+            const auto finish_router_cycle = [&](size_t committed) {
+                if (!slot.router_start) return;
+                const auto us = ggml_time_us() - slot.router_start;
+                if (slot.router_choice) router_tuner.observe(*slot.router_choice, committed, us * 1e-6);
+                SLT_INF(slot, "router_live kv=%d arm=%d proposed=%u rows=%zu committed=%zu wall_us=%" PRId64 "\n",
+                        slot.router_kv, slot.router_choice ? int(slot.router_choice->arm) : -1,
+                        slot.router_proposed, n_draft + 1, committed, us);
+                slot.router_start = 0;
+            };
             for (size_t i = 0; i < ids.size(); ++i) {
                 completion_token_output result;
 
@@ -5160,6 +5161,7 @@ private:
                 slot.stats.n_gen += 1;
 
                 if (!process_token(result, slot)) {
+                    finish_router_cycle(i + 1);
                     slot.print_timings();
                     send_final_response(slot);
                     slot.release();
@@ -5168,6 +5170,7 @@ private:
                 }
             }
 
+            finish_router_cycle(ids.size());
             slot.print_timings_tg();
 
             SLT_DBG(slot, "accepted %d/%d draft tokens, new n_tokens = %d\n", (int) n_accepted, (int) n_draft, slot.prompt.n_tokens());
