@@ -2523,6 +2523,13 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(selected_experts->src[0], "ffn_moe_argsort", il);
     }
     cb(selected_experts, "ffn_moe_topk", il);
+    if (cparams.trace_router && arch == LLM_ARCH_QWEN4EXP && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
+            n_tokens <= 32 && n_tokens == n_outputs && ubatch.n_seqs_unq == 1) {
+        auto * ids = ggml_dup(ctx0, selected_experts);
+        cb(ids, "router_trace", il);
+        ggml_set_output(ids);
+        ggml_build_forward_expand(gf, ids);
+    }
 
     if (arch == LLM_ARCH_GROVEMOE && n_expert != hparams.n_expert) {
         // TODO: Use scalar div instead when/if implemented
@@ -4314,6 +4321,11 @@ ggml_tensor * llm_graph_context::build_rs(
         const llm_graph_get_rows_fn & get_state_rows,
                bool   gathered) const {
     const auto * kv_state = inp->mctx;
+
+    if (kv_state->read_only()) {
+        GGML_ASSERT(!get_state_rows);
+        return ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, s, state_size, s->ne[1]), inp->s_copy_main);
+    }
 
     const bool in_place = inp->rs_in_place && !get_state_rows && !gathered;
 

@@ -1140,6 +1140,8 @@ private:
     // slots / clients
     std::vector<server_slot> slots;
 
+    int router_expert_budget = 0;
+    bool router_timing = false;
     int trace = 0;        // env: LLAMA_TRACE
     int slots_debug = 0;  // env: LLAMA_SERVER_SLOTS_DEBUG
     int slots_n_diff = 0; // env: LLAMA_SERVER_SLOTS_N_DIFF
@@ -1244,6 +1246,12 @@ private:
         const bool is_resume = sleeping;
 
         params_base = params;
+        if (const char * value = getenv("LLAMA_SPEC_ROUTER_TIMING")) {
+            router_timing = atoi(value) != 0;
+        }
+        if (const char * value = getenv("LLAMA_SPEC_ROUTER_EXPERT_BUDGET")) {
+            router_expert_budget = atoi(value);
+        }
         const auto output_limits = server_output_limits(params_base);
         params_base.n_outputs_max = output_limits.total;
         params_base.n_outputs_max_per_seq = output_limits.per_seq;
@@ -3908,7 +3916,11 @@ private:
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
             queue_tasks.yield_to_queue([&]() {
+                const int64_t start = router_timing ? ggml_time_us() : 0;
                 common_speculative_draft(spec.get());
+                if (router_timing) {
+                    SRV_INF("router_timing draft_us=%" PRId64 "\n", ggml_time_us() - start);
+                }
             });
         }
 
@@ -3918,6 +3930,27 @@ private:
             auto & ckpt  = slot.spec_ckpt;
 
             slot.stats.n_draft_tokens += draft.size();
+            if (router_expert_budget > 0 && draft.size() > 1) {
+                common_batch probe(ctx_tgt);
+                llama_pos pos = slot.prompt.tokens.pos_next();
+                probe.add(slot.sampled, pos++, slot.id, false);
+                for (auto token : draft) {
+                    probe.add(token, pos++, slot.id, false);
+                }
+                const int64_t start = router_timing ? ggml_time_us() : 0;
+                const size_t keep = llama_router_verify_prefix(ctx_tgt, probe.get(), router_expert_budget);
+                if (router_timing) {
+                    SLT_INF(slot, "router_timing probe_us=%" PRId64 " keep=%zu proposed=%zu\n",
+                            ggml_time_us() - start, keep, draft.size());
+                }
+                if (trace) {
+                    SLT_INF(slot, "router prefix %zu/%zu budget=%d\n", keep, draft.size(), router_expert_budget);
+                }
+                draft.resize(keep);
+                if (!slot.spec_draft_q.empty()) {
+                    slot.spec_draft_q.resize(keep);
+                }
+            }
 
             // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
             const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
@@ -4666,9 +4699,13 @@ private:
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
         queue_tasks.yield_to_queue([&]() {
+            const int64_t start = router_timing ? ggml_time_us() : 0;
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
+            }
+            if (router_timing && has_output && ret == 0) {
+                SRV_INF("router_timing target_us=%" PRId64 " rows=%d\n", ggml_time_us() - start, batch.view.size());
             }
         });
 

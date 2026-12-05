@@ -1104,6 +1104,10 @@ extern "C" {
                                                int32_t   idx,
                                        const llama_pos * pos);
 
+    // Experimental Qwen4 verifier. The batch is [anchor, draft...], one sequence.
+    // Returns the number of draft tokens to verify. Unsupported inputs keep the full width.
+    LLAMA_API int32_t llama_router_verify_prefix(struct llama_context * ctx, const struct llama_batch_ext * batch, int32_t budget);
+
     // TODO: implement get_embeddings() and get_logits() for llama_batch_ext
 
     // Return values are the same as llama_decode()

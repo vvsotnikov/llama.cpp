@@ -463,20 +463,22 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
 
     GGML_ASSERT(hparams.n_embd_head_v() == hparams.n_embd_head_k());
 
-    auto * inp = build_inp_mem_hybrid();
+    const bool probe = params.gtype == LLM_GRAPH_TYPE_ROUTER_PROBE;
+    auto * inp = probe ? nullptr : build_inp_mem_hybrid();
+    auto * rs = probe ? build_rs_inp() : inp->get_recr();
 
     // qwen4exp always builds llama_memory_hybrid_idx, so this downcast is safe
     // the indexer cache inside it is absent when the GGUF has no indexer tensors
-    const auto * mctx_hyb = static_cast<const llama_memory_hybrid_idx_context *>(inp->mctx);
+    const auto * mctx_hyb = inp ? static_cast<const llama_memory_hybrid_idx_context *>(inp->mctx) : nullptr;
 
-    const llama_kv_cache_context * mctx_idx = mctx_hyb->get_idx();
+    const llama_kv_cache_context * mctx_idx = mctx_hyb ? mctx_hyb->get_idx() : nullptr;
     if (mctx_idx) {
         GGML_ASSERT(mctx_idx->get_n_kv() == inp->mctx->get_attn()->get_n_kv() &&
                 "the indexer cache must track the attention cache cell for cell");
     }
 
     ggml_tensor * ple_emb = nullptr;
-    if (hparams.ple_n_heads > 0) {
+    if (!probe && hparams.ple_n_heads > 0) {
         ple_emb = build_inp_ple(mctx_hyb);
         // make sure ple_emb and build_inp_embd are in the same graph split
         ggml_build_forward_expand(gf, ple_emb);
@@ -493,8 +495,8 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         inp_kpool = build_inp_kpool(mctx_hyb);
     }
 
-    ggml_tensor * inp_pos     = build_inp_pos();
-    ggml_tensor * inp_out_ids = build_inp_out_ids();
+    ggml_tensor * inp_pos     = probe ? nullptr : build_inp_pos();
+    ggml_tensor * inp_out_ids = probe ? nullptr : build_inp_out_ids();
 
     // the wide residual starts as hc identical copies of the embedding
     ggml_tensor * res_hc = ggml_repeat_4d(ctx0,
@@ -527,7 +529,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         ggml_build_forward_expand(gf, cur);
 
         if (hparams.is_recr(il)) {
-            cur = build_layer_attn_linear(inp->get_recr(), cur, il);
+            cur = build_layer_attn_linear(rs, cur, il);
         } else {
             cur = build_layer_attn(inp->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il);
         }
@@ -553,6 +555,16 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                 il);
         cur = ffn_mix.cur;
 
+        if (probe) {
+            // Keep only router dependencies. Conv and GDN stores are separate graph roots.
+            ggml_tensor * probs = ggml_soft_max(ctx0, build_lora_mm(model.layers[il].ffn_gate_inp, cur));
+            auto * ids = ggml_cont(ctx0, ggml_argsort_top_k(ctx0, probs, n_expert_used));
+            ggml_set_name(ids, "router_probe_ids");
+            ggml_set_output(ids);
+            ggml_graph_clear(gf);
+            ggml_build_forward_expand(gf, ids);
+            return;
+        }
         cur = build_layer_ffn(cur, il);
         cb(cur, "ffn_out", il);
 

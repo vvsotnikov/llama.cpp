@@ -172,6 +172,10 @@ public:
             llama_memory_recurrent * mem,
             std::vector<llama_ubatch> ubatches);
 
+    // Read one existing cell without advancing it or consuming a pending rollback.
+    llama_memory_recurrent_context(llama_memory_recurrent * mem, int32_t read_cell);
+    bool read_only() const { return read_cell >= 0; }
+
     virtual ~llama_memory_recurrent_context();
 
     //
@@ -222,4 +226,5 @@ private:
     //
 
     const bool is_full = false;
+    const int32_t read_cell = -1;
 };

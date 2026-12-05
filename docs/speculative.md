@@ -485,6 +485,27 @@ Each n-gram implementation has its own parameter:
 - `--spec-ngram-map-k-min-hits` for `ngram-map-k`
 - `--spec-ngram-map-k4v-min-hits` for `ngram-map-k4v`
 
+## Experimental Qwen4 first-router verification budget
+
+Set `LLAMA_SPEC_ROUTER_EXPERT_BUDGET` on `llama-server` to a positive count to enable the experiment.
+The default is zero. It applies to a single sequence of proposals for a Qwen4 MoE target with a recurrent
+first layer. For example, use a budget of 24 with `--spec-type draft-mtp --spec-draft-n-max 6`, or use
+`--spec-type draft-dflash2 -md DRAFT.gguf` with the same maximum.
+
+The target previews the anchor and proposals through its first router using the current recurrent state.
+The server counts distinct experts across consecutive rows and retains the prefix through the row that
+reaches the budget. Keeping that proposal makes the decision to verify it independent of its own value.
+The target then verifies the retained prefix normally. The preview has its own graph and scheduler and
+repeats the first layer's prefix. Drafting still incurs the cost of the full proposal block. Unsupported
+target shapes and unavailable preview states fall back to the full block.
+
+Compare output tokens per second against speculation off and fixed draft widths on the same inputs.
+A budget above the total expert count exercises the preview at full width. For diagnostics, set
+`LLAMA_TRACE=1` to log the kept and proposed lengths. `LLAMA_SPEC_ROUTER_TIMING=1` logs draft, preview
+and target times in microseconds. `LLAMA_SPEC_ROUTER_TRACE=1` with `-lv 4` reads back each layer's
+expert IDs on single-sequence verification batches of up to 32 rows. Layer -1 is the preview.
+Expert tracing synchronizes the backend and affects timings.
+
 ## Statistics
 Each speculative decoding implementation prints statistics.
 

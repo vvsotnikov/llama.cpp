@@ -1411,6 +1411,11 @@ llama_memory_recurrent_context::llama_memory_recurrent_context(
         llama_memory_recurrent * mem,
         std::vector<llama_ubatch> ubatches) : status(LLAMA_MEMORY_STATUS_SUCCESS), mem(mem), ubatches(std::move(ubatches)) {}
 
+llama_memory_recurrent_context::llama_memory_recurrent_context(llama_memory_recurrent * mem, int32_t read_cell) :
+    status(LLAMA_MEMORY_STATUS_SUCCESS), mem(mem), read_cell(read_cell) {
+    GGML_ASSERT(read_cell >= 0 && (uint32_t) read_cell < mem->size);
+}
+
 llama_memory_recurrent_context::~llama_memory_recurrent_context() = default;
 
 bool llama_memory_recurrent_context::next() {
@@ -1450,18 +1455,30 @@ const llama_ubatch & llama_memory_recurrent_context::get_ubatch() const {
 }
 
 uint32_t llama_memory_recurrent_context::get_n_rs() const {
+    if (read_only()) {
+        return 1;
+    }
     return is_full ? mem->size : mem->n;
 }
 
 uint32_t llama_memory_recurrent_context::get_head() const {
+    if (read_only()) {
+        return read_cell;
+    }
     return is_full ? 0 : mem->head;
 }
 
 int32_t llama_memory_recurrent_context::get_rs_z() const {
+    if (read_only()) {
+        return -1;
+    }
     return is_full ? 0 : mem->rs_z;
 }
 
 bool llama_memory_recurrent_context::get_rs_in_place() const {
+    if (read_only()) {
+        return false;
+    }
     // rollback snapshots, zeroed states and extra states go through the gather
     if (is_full || get_rs_snapshots() || mem->rs_z >= 0 || mem->n != get_ubatch().n_seqs) {
         return false;
@@ -1515,10 +1532,16 @@ bool llama_memory_recurrent_context::get_rs_snapshots() const {
 }
 
 uint32_t llama_memory_recurrent_context::get_rs_rep(int i) const {
+    if (read_only()) {
+        return mem->cells[read_cell].rs_pend;
+    }
     return is_full ? 0 : mem->cells[i + mem->head].rs_rep;
 }
 
 int32_t llama_memory_recurrent_context::s_copy(int i) const {
+    if (read_only()) {
+        return mem->cells[read_cell].src;
+    }
     const uint32_t cell_idx = i + mem->head;
     const int32_t  src0     = mem->cells[cell_idx].src0;
 

@@ -7,6 +7,8 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
+#include "llama-memory-hybrid.h"
+#include "llama-memory-recurrent.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -383,6 +385,8 @@ llama_context::llama_context(
     }
 
     {
+        const char * trace_router = getenv("LLAMA_SPEC_ROUTER_TRACE");
+        cparams.trace_router = trace_router && atoi(trace_router) != 0;
         const char * LLAMA_MOE_RANDOM_ROUTING = getenv("LLAMA_MOE_RANDOM_ROUTING");
         cparams.moe_random_routing = LLAMA_MOE_RANDOM_ROUTING ? (atoi(LLAMA_MOE_RANDOM_ROUTING) != 0) : false;
 
@@ -772,6 +776,8 @@ void llama_context::sched_reserve() {
     }
 
     sched_need_reserve = false;
+    router_sched.reset();
+    router_graph.reset();
 
     LLAMA_LOG_INFO("%s: reserving ...\n", __func__);
 
@@ -1819,6 +1825,18 @@ bool llama_context::set_adapter_cvec(
     return res;
 }
 
+static void trace_routes(const ggml_tensor * ids, const llama_ubatch & ub, int layer) {
+    std::vector<int32_t> routes(ggml_nelements(ids));
+    GGML_ASSERT(ggml_is_contiguous(ids) && ids->type == GGML_TYPE_I32);
+    ggml_backend_tensor_get(ids, routes.data(), 0, ggml_nbytes(ids));
+    std::string list;
+    for (int id : routes) {
+        list += " " + std::to_string(id);
+    }
+    LLAMA_LOG_INFO("router_trace seq=%d pos=%d rows=%d layer=%d ids=%s\n",
+            ub.seq_id_unq[0], ub.pos[0], (int) ids->ne[1], layer, list.c_str());
+}
+
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
@@ -1880,6 +1898,17 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
         return nullptr;
+    }
+
+    if (cparams.trace_router && model.arch == LLM_ARCH_QWEN4EXP && gtype == LLM_GRAPH_TYPE_DEFAULT &&
+            ubatch.n_tokens == (uint32_t) n_outputs && ubatch.n_tokens <= 32 && ubatch.n_seqs_unq == 1) {
+        ggml_backend_sched_synchronize(sched.get());
+        for (uint32_t il = 0; il < model.hparams.n_layer(); ++il) {
+            const auto name = "router_trace-" + std::to_string(il);
+            if (auto * ids = ggml_graph_get_tensor(gf, name.c_str())) {
+                trace_routes(ids, ubatch, il);
+            }
+        }
     }
 
     ret = GGML_STATUS_SUCCESS;
@@ -5209,6 +5238,99 @@ void llama_opt_epoch(
         idata_split,
         callback_train,
         callback_eval);
+}
+
+int llama_context::router_verify_prefix(const llama_batch_ext & batch, int budget) {
+    const int width = (int) batch.tokens.size() - 1;
+    if (width <= 1 || budget <= 0 || batch.tokens.size() > cparams.n_ubatch ||
+            model.arch != LLM_ARCH_QWEN4EXP || cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT ||
+            !model.hparams.is_recr(0) || model.hparams.is_ple(0) || !model.layers[0].ffn_gate_inp ||
+            model.hparams.n_expert == 0 ||
+            model.hparams.n_expert_groups > 1 || cparams.moe_random_routing || sched_need_reserve ||
+            model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+        return std::max(width, 0);
+    }
+    llama_batch_allocr alloc(model.hparams.n_pos_per_embd());
+    if (!alloc.init(batch, model.vocab, false)) {
+        return width;
+    }
+    auto ub = alloc.split_equal(width + 1, true, 0);
+    if (!ub.token || ub.embd || ub.n_tokens != batch.tokens.size() || ub.n_seqs_unq != 1) {
+        return width;
+    }
+    auto * rec = static_cast<llama_memory_hybrid *>(memory.get())->get_mem_recr();
+    const auto seq = ub.seq_id_unq[0];
+    if (seq < 0 || (size_t) seq >= rec->cells.size() || ((size_t) seq < rec->rs_idx.size() && rec->rs_idx[seq] != 0)) {
+        return width;
+    }
+    const int cell = rec->cells[seq].tail;
+    if (cell < 0 || rec->cells[cell].src < 0 || rec->cells[cell].pos + 1 != ub.pos[0]) {
+        return width;
+    }
+
+    synchronize();
+    llama_memory_recurrent_context preview(rec, cell);
+    if (!router_sched) {
+        router_sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(),
+                    backend_ptrs.size(), GGML_DEFAULT_GRAPH_SIZE, false, cparams.op_offload));
+    }
+    const bool fresh = !router_graph;
+    if (fresh) {
+        router_graph = std::make_unique<llm_graph_result>(GGML_DEFAULT_GRAPH_SIZE);
+    }
+    auto params = graph_params(router_graph.get(), ub, &preview, LLM_GRAPH_TYPE_ROUTER_PROBE);
+    params.sched = router_sched.get();
+    params.n_outputs = 0;
+    params.samplers.clear();
+    params.cb = nullptr;
+    if (fresh || !router_graph->can_reuse(params)) {
+        ggml_backend_sched_reset(router_sched.get());
+        router_graph->reset();
+        auto * gf = model.build_graph(params);
+        if (!ggml_backend_sched_alloc_graph(router_sched.get(), gf)) {
+            router_sched.reset();
+            router_graph.reset();
+            LLAMA_LOG_WARN("%s: router allocation failed, verifying full block\n", __func__);
+            return width;
+        }
+    }
+    router_graph->set_inputs(&ub);
+    if (ggml_backend_sched_graph_compute(router_sched.get(), router_graph->get_gf()) != GGML_STATUS_SUCCESS) {
+        router_sched.reset();
+        router_graph.reset();
+        LLAMA_LOG_WARN("%s: router compute failed, verifying full block\n", __func__);
+        return width;
+    }
+    auto * ids = ggml_graph_get_tensor(router_graph->get_gf(), "router_probe_ids");
+    GGML_ASSERT(ids && ggml_is_contiguous(ids) && ids->ne[1] == width + 1);
+    std::vector<int32_t> routes(ggml_nelements(ids));
+    ggml_backend_tensor_get(ids, routes.data(), 0, ggml_nbytes(ids));
+
+    if (cparams.trace_router) {
+        trace_routes(ids, ub, -1);
+    }
+
+    std::vector<bool> seen(model.hparams.n_expert, false);
+    int count = 0;
+    for (int row = 0; row < width; ++row) {
+        for (int k = 0; k < ids->ne[0]; ++k) {
+            const int expert = routes[row * ids->ne[0] + k];
+            GGML_ASSERT(expert >= 0 && (size_t) expert < seen.size());
+            if (!seen[expert]) {
+                seen[expert] = true;
+                ++count;
+            }
+        }
+        // Keep the crossing row so a decision to verify a proposal never depends on its value.
+        if (count >= budget) {
+            return std::max(row, 1);
+        }
+    }
+    return width;
+}
+
+int32_t llama_router_verify_prefix(llama_context * ctx, const llama_batch_ext * batch, int32_t budget) {
+    return ctx->router_verify_prefix(*batch, budget);
 }
 
 int32_t llama_process(llama_context * ctx, llama_process_type type, llama_batch_ext * batch) {
