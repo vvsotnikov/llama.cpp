@@ -501,6 +501,7 @@ Set `LLAMA_SPEC_ROUTER_LIVE` on a server with `-np 1` and `--spec-type draft-mtp
 | Value | Behavior |
 |---|---|
 | `auto-width` | Learns among native draft lengths, marginal cutoffs, and route-independent retained widths. A native arm chooses its proposal length before drafting and bypasses the split. |
+| `auto-native` | Tunes only native proposal lengths before drafting. It uses the same reward and exploration policy as the joint learner. |
 | `auto` | Keeps the configured draft horizon. Learns among native full verification, marginal cutoffs and route-independent retained widths. |
 | `marginal=N` | Retains the anchor, then stops before the first row introducing more than N previously unseen first-layer routed experts in this block. |
 | `rows=N` | Uses the same stage and retains up to N rows independent of routing. A full-block cap measures the cost of the boundary. |

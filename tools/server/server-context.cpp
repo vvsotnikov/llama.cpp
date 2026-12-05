@@ -1268,8 +1268,8 @@ private:
         router_record = std::getenv("LLAMA_SPEC_ROUTER_RECORD") != nullptr;
         if (const char * value = std::getenv("LLAMA_SPEC_ROUTER_LIVE")) {
             router_live = value;
-            if (router_live != "auto" && router_live != "auto-width" && router_live != "replay" && router_live.compare(0, 5, "rows=") && router_live.compare(0, 9, "marginal="))
-                throw std::invalid_argument("router live expects auto, auto-width, replay, rows=N or marginal=N");
+            if (router_live != "auto" && router_live != "auto-width" && router_live != "auto-native" && router_live != "replay" && router_live.compare(0, 5, "rows=") && router_live.compare(0, 9, "marginal="))
+                throw std::invalid_argument("router live expects auto, auto-width, auto-native, replay, rows=N or marginal=N");
             const auto eq = router_live.find('=');
             if (eq != std::string::npos) {
                 const auto digits = router_live.substr(eq + 1);
@@ -3936,11 +3936,17 @@ private:
                         slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
 
                         bool limit_draft_work = false;
-                        if (router_live == "auto-width" && slots.size() == 1) {
+                        if ((router_live == "auto-width" || router_live == "auto-native") && slots.size() == 1) {
                             const uint32_t top_k = llama_model_n_expert_used(llama_get_model(ctx_tgt));
                             slot.router_offer_cap = std::min(n_draft_max, common_speculative_n_max(spec.get())) + 1;
-                            slot.router_choice = router_tuner.choose(slot.prompt.tokens.pos_next(), slot.router_offer_cap, top_k, true);
-                            const uint32_t first_native = top_k + slot.router_offer_cap;
+                            const bool native_only = router_live == "auto-native";
+                            const auto pos = slot.prompt.tokens.pos_next();
+                            // Native-only arm 0 keeps the configured horizon. Arms 1..max-1
+                            // choose that many proposals. Both experiments use the same learner.
+                            slot.router_choice = native_only
+                                ? router_tuner.choose(pos, std::max(slot.router_offer_cap - 1, 1u), 0)
+                                : router_tuner.choose(pos, slot.router_offer_cap, top_k, true);
+                            const uint32_t first_native = native_only ? 1 : top_k + slot.router_offer_cap;
                             if (slot.router_choice->arm >= first_native) {
                                 n_draft_max = slot.router_choice->arm - first_native + 1;
                                 limit_draft_work = true;
@@ -4006,10 +4012,10 @@ private:
                     slot.router_kv = slot.prompt.tokens.pos_next();
                     uint32_t marginal = top_k, cap = slot.router_proposed;
                     bool bypass = false;
-                    if (router_live == "auto" || router_live == "auto-width") {
+                    if (router_live == "auto" || router_live == "auto-width" || router_live == "auto-native") {
                         if (!slot.router_choice) slot.router_choice = router_tuner.choose(slot.router_kv, cap, top_k);
                         const uint32_t arm = slot.router_choice->arm;
-                        bypass = arm == 0 || (router_live == "auto-width" && arm >= top_k + slot.router_offer_cap);
+                        bypass = router_live == "auto-native" || arm == 0 || (router_live == "auto-width" && arm >= top_k + slot.router_offer_cap);
                         if (arm && arm <= top_k) marginal = arm - 1;
                         else if (arm > top_k) cap = arm - top_k;
                     } else if (router_live == "replay") {
