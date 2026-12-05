@@ -512,6 +512,11 @@ that layer's attention mixer. The default uses the mean of the hyper-connection 
 two with the same draft file, seed, sampling policy and verification width. This switch applies to
 layer-input feature exports on Qwen4-35B-A3B.
 
+For image prompts the target processes the image normally. The DFlash2 drafter skips image rows
+that share one temporal M-RoPE position. Its scalar-position KV cache resumes with the next text
+features at their target positions. This permits a forward gap only for feature injection from
+an M-RoPE target that has already processed the requested positions.
+
 ## Statistics
 Each speculative decoding implementation prints statistics.
 

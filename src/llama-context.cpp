@@ -2248,7 +2248,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
     }
 
-    if (!balloc->init(batch_inp, vocab, output_all)) {
+    const llama_memory_i * feature_source = nullptr;
+    if (model.arch == LLM_ARCH_DFLASH && cparams.ctx_other &&
+            cparams.ctx_other->get_model().hparams.n_pos_per_embd() > 1 &&
+            llama_model_dflash_variant(&model) == LLAMA_DFLASH_VARIANT_DFLASH2 &&
+            (has_embd_row || (batch_inp.tokens.front().has_embd && batch_inp.tokens.front().id == LLAMA_TOKEN_NULL))) {
+        feature_source = cparams.ctx_other->get_memory();
+    }
+    if (!balloc->init(batch_inp, vocab, output_all, feature_source)) {
         LLAMA_LOG_ERROR("%s: failed to initialize batch\n", __func__);
         return -1;
     }

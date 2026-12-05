@@ -49,7 +49,8 @@ llama_batch_allocr::llama_batch_allocr(uint32_t n_pos_per_embd, bool allow_mixed
 bool llama_batch_allocr::init(
         const llama_batch_ext & batch_inp,
         const llama_vocab & vocab,
-        bool output_all) {
+        bool output_all,
+        const llama_memory_i * feature_source) {
     clear();
 
     this->vocab        = &vocab;
@@ -494,13 +495,12 @@ bool llama_batch_allocr::init(
             const llama_pos p0 = mem ? mem->seq_pos_max(s) : -1;
 
             if (p0 >= 0) {
-                bool ok = true;
-
-                if (seq_pos_min(s) != p0 + 1) {
-                    ok = false;
-                }
-
-                if (!ok) {
+                const llama_pos first = seq_pos_min(s);
+                // A scalar-position DFlash2 cache skips pinned M-RoPE image rows. Resume
+                // at an already processed target position when injecting its text features.
+                const bool source_gap = feature_source && !has_token && first > p0 + 1 &&
+                        seq_pos_max(s) <= feature_source->seq_pos_max(s);
+                if (first != p0 + 1 && !source_gap) {
                     LLAMA_LOG_ERROR(
                             "%s: the tokens of sequence %d in the input batch have inconsistent sequence positions:\n"
                             " - the last position stored in the memory module of the context (i.e. the KV cache) for sequence %d is X = %d\n"

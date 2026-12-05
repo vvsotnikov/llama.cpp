@@ -244,6 +244,23 @@ static void test_init(testing & t) {
         t.assert_equal(12, ba.seq_pos_max(0));
     });
 
+    t.test("feature_injection_after_skipped_image", [&](testing & t) {
+        mock_memory draft, target;
+        draft.ranges[0] = {0, 16};
+        target.ranges[0] = {0, 33};
+        llama_batch_allocr ba(1);
+        batch_builder features(2, &draft);
+        features.add(32, {0}, false);
+        features.add(33, {0}, true);
+        t.assert_true("ordinary scalar cache rejects the jump", !ba.init(features.b, vocab, false));
+        t.assert_true("target features resume after the image", ba.init(features.b, vocab, false, &target));
+        target.ranges[0].second = 32;
+        t.assert_true("every feature must already exist in the source", !ba.init(features.b, vocab, false, &target));
+        target.ranges[0].second = 33;
+        draft.ranges[0].second = 32;
+        t.assert_true("an overlapping injection is rejected", !ba.init(features.b, vocab, false, &target));
+    });
+
     t.test("pos_continuity_with_memory", [&](testing & t) {
         mock_memory mem;
         mem.ranges[0] = {0, 9};

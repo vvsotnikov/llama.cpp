@@ -185,7 +185,8 @@ public:
     bool init(
             const llama_batch_ext & batch_inp,
             const llama_vocab & vocab,
-            bool output_all);
+            bool output_all,
+            const llama_memory_i * feature_source = nullptr);
 
     const llama_batch & get_batch() const;
 
