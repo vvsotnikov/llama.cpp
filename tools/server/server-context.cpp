@@ -311,6 +311,7 @@ struct server_slot {
     int64_t router_start = 0;
     int32_t router_kv = 0;
     uint32_t router_proposed = 0;
+    uint32_t router_offer_cap = 0;
 
     // draft candidates per token in spec_draft; only draft-simple and draft-mtp fill it
     std::vector<std::vector<llama_token_data>> spec_draft_q;
@@ -1151,6 +1152,8 @@ private:
 
     int router_expert_budget = 0;
     std::string router_live;
+    bool router_record = false;
+    uint32_t router_fixed = 0;
     RouterCutTuner router_tuner;
     bool router_timing = false;
     int trace = 0;        // env: LLAMA_TRACE
@@ -1260,13 +1263,30 @@ private:
         if (const char * value = getenv("LLAMA_SPEC_ROUTER_TIMING")) {
             router_timing = atoi(value) != 0;
         }
+        router_tuner = RouterCutTuner{};
+        router_live.clear();
+        router_record = std::getenv("LLAMA_SPEC_ROUTER_RECORD") != nullptr;
         if (const char * value = std::getenv("LLAMA_SPEC_ROUTER_LIVE")) {
             router_live = value;
-            if (router_live != "auto" && router_live.compare(0, 5, "rows=") && router_live.compare(0, 9, "marginal="))
-                throw std::invalid_argument("router live expects auto, rows=N or marginal=N");
+            if (router_live != "auto" && router_live != "auto-width" && router_live != "replay" && router_live.compare(0, 5, "rows=") && router_live.compare(0, 9, "marginal="))
+                throw std::invalid_argument("router live expects auto, auto-width, replay, rows=N or marginal=N");
+            const auto eq = router_live.find('=');
+            if (eq != std::string::npos) {
+                const auto digits = router_live.substr(eq + 1);
+                size_t used = 0;
+                const auto n = std::stoul(digits, &used);
+                if (digits.empty() || digits.find_first_not_of("0123456789") != std::string::npos ||
+                        used != digits.size() || n > INT32_MAX || (n == 0 && router_live.compare(0, 5, "rows=") == 0))
+                    throw std::invalid_argument("invalid router cut value");
+                router_fixed = static_cast<uint32_t>(n);
+            }
+            if (router_live == "replay") router_tuner.readWidths(std::getenv("LLAMA_SPEC_ROUTER_WIDTH_FILE"));
         }
         if (const char * value = getenv("LLAMA_SPEC_ROUTER_EXPERT_BUDGET")) {
             router_expert_budget = atoi(value);
+        }
+        if (router_expert_budget > 0 && !router_live.empty()) {
+            throw std::invalid_argument("select one first-router verification experiment");
         }
         const auto output_limits = server_output_limits(params_base);
         params_base.n_outputs_max = output_limits.total;
@@ -3882,7 +3902,7 @@ private:
                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
-                const int n_draft_max = slot.get_n_draft_max();
+                int n_draft_max = slot.get_n_draft_max();
 
                 if (n_draft_max > 0) {
                     GGML_ASSERT(slot.can_speculate());
@@ -3912,6 +3932,17 @@ private:
 
                         slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
 
+                        bool limit_draft_work = false;
+                        if (router_live == "auto-width" && slots.size() == 1) {
+                            const uint32_t top_k = llama_model_n_expert_used(llama_get_model(ctx_tgt));
+                            slot.router_offer_cap = std::min(n_draft_max, common_speculative_n_max(spec.get())) + 1;
+                            slot.router_choice = router_tuner.choose(slot.prompt.tokens.pos_next(), slot.router_offer_cap, top_k, true);
+                            const uint32_t first_native = top_k + slot.router_offer_cap;
+                            if (slot.router_choice->arm >= first_native) {
+                                n_draft_max = slot.router_choice->arm - first_native + 1;
+                                limit_draft_work = true;
+                            }
+                        }
                         const bool spec_reject = slot.use_spec_rejection();
 
                         common_speculative_get_draft_params(spec.get(), slot.id) = {
@@ -3924,6 +3955,7 @@ private:
                             /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
                             /* .temp     = */ slot.task->params.sampling.temp,
                             /* .seed     = */ slot.task->params.sampling.seed,
+                            /* .limit_draft_work = */ limit_draft_work,
                         };
 
                         drafting.push_back(&slot);
@@ -3952,6 +3984,11 @@ private:
             auto & ckpt  = slot.spec_ckpt;
 
             slot.stats.n_draft_tokens += draft.size();
+            if (router_record && !draft.empty()) {
+                std::string ids = std::to_string(slot.sampled);
+                for (auto tok : draft) ids += " " + std::to_string(tok);
+                SLT_INF(slot, "router_offer kv=%d ids=%s\n", slot.prompt.tokens.pos_next(), ids.c_str());
+            }
             const bool live = slot.router_start && !draft.empty() && !slot.spec_is_replay &&
                 common_speculative_get_synth_probs(spec.get()).empty();
             if ((router_expert_budget > 0 && draft.size() > 1) || live) {
@@ -3969,17 +4006,18 @@ private:
                     slot.router_kv = slot.prompt.tokens.pos_next();
                     uint32_t marginal = top_k, cap = slot.router_proposed;
                     bool bypass = false;
-                    if (router_live == "auto") {
-                        slot.router_choice = router_tuner.choose(slot.router_kv, cap, top_k);
+                    if (router_live == "auto" || router_live == "auto-width") {
+                        if (!slot.router_choice) slot.router_choice = router_tuner.choose(slot.router_kv, cap, top_k);
                         const uint32_t arm = slot.router_choice->arm;
-                        bypass = arm == 0;
+                        bypass = arm == 0 || (router_live == "auto-width" && arm >= top_k + slot.router_offer_cap);
                         if (arm && arm <= top_k) marginal = arm - 1;
                         else if (arm > top_k) cap = arm - top_k;
+                    } else if (router_live == "replay") {
+                        cap = router_tuner.replayWidth();
                     } else if (router_live.compare(0, 5, "rows=") == 0) {
-                        cap = std::stoul(router_live.substr(5));
-                        if (!cap) throw std::invalid_argument("rows must be positive");
+                        cap = router_fixed;
                     } else {
-                        marginal = std::stoul(router_live.substr(9));
+                        marginal = router_fixed;
                         if (marginal > top_k) throw std::invalid_argument("marginal exceeds expert top-k");
                     }
                     if (!bypass) keep = llama_router_verify_live(ctx_tgt, probe.get(), marginal, cap);

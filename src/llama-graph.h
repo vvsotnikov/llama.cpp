@@ -1062,6 +1062,8 @@ public:
     // Owned, dense stage outputs consumed by a kept-width continuation.
     std::map<std::string, ggml_tensor *> router_boundary;
     bool stage_router = false;
+    ggml_tensor * resumed_weights = nullptr;
+    ggml_tensor * resumed_ids = nullptr;
     void save_router_tensor(ggml_context * ctx, const char * name, ggml_tensor * src);
     // important graph nodes
     ggml_tensor * t_inp_tokens  = nullptr;

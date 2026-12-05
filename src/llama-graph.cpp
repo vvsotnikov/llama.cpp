@@ -1628,6 +1628,8 @@ void llm_graph_result::save_router_tensor(ggml_context * ctx, const char * name,
 void llm_graph_result::reset() {
     router_boundary.clear();
     stage_router = false;
+    resumed_weights = nullptr;
+    resumed_ids = nullptr;
     t_inp_tokens  = nullptr;
     t_inp_embd    = nullptr;
     t_logits      = nullptr;
@@ -2526,7 +2528,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     }
 
     // select experts
-    ggml_tensor * selected_experts = selected_experts_in;
+    ggml_tensor * selected_experts = il == 0 && res->resumed_ids ? res->resumed_ids : selected_experts_in;
     if (selected_experts == nullptr) {
         selected_experts = ggml_argsort_top_k(ctx0, selection_probs, n_expert_used); // [n_expert_used, n_tokens]
         cb(selected_experts->src[0], "ffn_moe_argsort", il);
@@ -2587,8 +2589,19 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(weights, "ffn_moe_weights_scaled", il);
     }
 
+    // The continuation already owns the normalized routed weights. Leaving
+    // the local router nodes unreachable excludes them from its graph.
+    if (il == 0 && res->resumed_weights) weights = res->resumed_weights;
+
     //call early so that topk-moe can be used
     ggml_build_forward_expand(gf, weights);
+
+    if (il == 0 && res->stage_router) {
+        res->save_router_tensor(ctx0, "weights", weights);
+        res->save_router_tensor(ctx0, "ids", selected_experts);
+        ggml_set_name(res->router_boundary.at("ids"), "router_probe_ids");
+        return cur;
+    }
 
     // benchmark only: the expert GEMMs use random ids, the router above is not changed
     if (cparams.moe_random_routing && n_expert == hparams.n_expert && n_expert_used <= hparams.n_expert_used_max() && n_tokens <= ubatch.n_tokens) {

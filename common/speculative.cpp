@@ -1680,7 +1680,10 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             const int32_t n = (int32_t) dp.pos0;
 
-            const int32_t n_draft = params.n_max;
+            const int32_t n_draft = dp.limit_draft_work ? std::min(params.n_max, dp.n_max) : params.n_max;
+            if (dp.limit_draft_work) {
+                SPC_DBG("router native DFlash2 noise block rows=%d\n", n_draft + 1);
+            }
             const int32_t n_block_tokens = n_draft + 1;
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
@@ -2355,7 +2358,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
                 }
 
-                if (params.n_max <= (int) result.size()) {
+                const int32_t limit = dp.limit_draft_work ? std::min(params.n_max, dp.n_max) : params.n_max;
+                if (limit <= (int) result.size()) {
+                    if (dp.limit_draft_work) {
+                        SPC_DBG("router native MTP steps=%zu\n", result.size());
+                    }
                     drafting[seq_id] = false;
                     n_drafting--;
                     continue;

@@ -177,6 +177,7 @@ llama_memory_recurrent::llama_memory_recurrent(
 }
 
 void llama_memory_recurrent::clear(bool data) {
+    ++edit_version;
     for (int32_t i = 0; i < (int32_t) size; ++i) {
         cells[i].pos = -1;
         cells[i].seq_id.clear();
@@ -200,6 +201,7 @@ void llama_memory_recurrent::clear(bool data) {
 }
 
 bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    ++edit_version;
     uint32_t new_head = size;
 
     if (p0 < 0) {
@@ -303,6 +305,7 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
 }
 
 void llama_memory_recurrent::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
+    ++edit_version;
     if (seq_id_src == seq_id_dst) {
         return;
     }
@@ -340,6 +343,7 @@ void llama_memory_recurrent::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id
 }
 
 void llama_memory_recurrent::seq_keep(llama_seq_id seq_id) {
+    ++edit_version;
     uint32_t new_head = size;
 
     for (uint32_t i = 0; i < size; ++i) {
@@ -372,6 +376,7 @@ void llama_memory_recurrent::seq_keep(llama_seq_id seq_id) {
 }
 
 void llama_memory_recurrent::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
+    ++edit_version;
     if (shift == 0) {
         return;
     }
@@ -402,6 +407,7 @@ void llama_memory_recurrent::seq_add(llama_seq_id seq_id, llama_pos p0, llama_po
 }
 
 void llama_memory_recurrent::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) {
+    ++edit_version;
     if (d == 1) {
         return;
     }
@@ -925,6 +931,7 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
 }
 
 void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    ++edit_version;
     GGML_UNUSED(flags);
 
     uint32_t cell_count;

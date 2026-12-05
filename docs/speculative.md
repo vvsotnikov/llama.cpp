@@ -485,6 +485,39 @@ Each n-gram implementation has its own parameter:
 - `--spec-ngram-map-k-min-hits` for `ngram-map-k`
 - `--spec-ngram-map-k4v-min-hits` for `ngram-map-k4v`
 
+## Experimental Qwen4 live first-router cutoff
+
+The single-slot server can retain a variable-length prefix of the current speculative block.
+It runs the target through its first MoE router once. It copies the selected expert IDs
+to the host, selects the retained prefix, and resumes the target immediately before the
+first expert computation. The continuation consumes the original routing weights and
+recurrent inputs. Its physical row count includes the anchor. When a cut discards a
+proposal's input row, the sampler can still check that proposal with its parent's logits
+and draft probability. The resulting token becomes the next anchor.
+
+Set `LLAMA_SPEC_ROUTER_LIVE` on a server with `-np 1` and `--spec-type draft-mtp` or
+`--spec-type draft-dflash2`. Leave it unset for native verification.
+
+| Value | Behavior |
+|---|---|
+| `auto-width` | Learns among native draft lengths, marginal cutoffs, and route-independent retained widths. A native arm chooses its proposal length before drafting and bypasses the split. |
+| `auto` | Keeps the configured draft horizon. Learns among native full verification, marginal cutoffs and route-independent retained widths. |
+| `marginal=N` | Retains the anchor, then stops before the first row introducing more than N previously unseen first-layer routed experts in this block. |
+| `rows=N` | Uses the same stage and retains up to N rows independent of routing. A full-block cap measures the cost of the boundary. |
+| `replay` | Takes successive row caps from the whitespace-separated positive integers in `LLAMA_SPEC_ROUTER_WIDTH_FILE`, cycling at EOF. Use a shuffled or rotated donor sequence to measure the value of the routing signal. |
+
+The learner starts fresh at model load. It keeps separate statistics for the occupied
+position's power-of-two bucket and block width. Its reward is completed tokens per
+wall-clock second from drafting through verification. It begins with native verification,
+explores each arm three times, then continues exploring on one in sixteen choices.
+A model or quantization change requires its own observations. Enable
+`LLAMA_SPEC_ROUTER_RECORD=1` to capture offered token IDs for diagnostic replay.
+
+The continuation requires a supported Qwen4 recurrent first layer, recurrent replay space
+for the offered block and a single target sequence. An unavailable boundary uses ordinary
+verification. Keep concurrent slots and multi-sequence batches on the native path when
+comparing this experiment. Use one router experiment per server.
+
 ## Experimental Qwen4 first-router verification budget
 
 Set `LLAMA_SPEC_ROUTER_EXPERT_BUDGET` on `llama-server` to a positive count to enable the experiment.

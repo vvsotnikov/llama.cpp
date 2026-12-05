@@ -742,7 +742,7 @@ static float prob_of(const llama_token_data * data, size_t n, llama_token id) {
 // Preserves the target distribution exactly, and accepts more often than matching does when the
 // draft samples instead of taking its argmax.
 std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q, bool grammar_first, bool terminal) {
-    GGML_ASSERT(idxs.size()    == draft.size() + (terminal ? 0 : 1) && "idxs.size() must be draft.size() + 1");
+    GGML_ASSERT(idxs.size()    == draft.size() + (terminal ? 0 : 1) && "missing target distribution");
     GGML_ASSERT(draft_q.size() == draft.size() && "draft_q must have one entry per draft token");
 
     std::vector<llama_token> result;

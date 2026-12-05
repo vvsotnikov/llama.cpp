@@ -489,10 +489,6 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         ggml_build_forward_expand(gf, ple_emb);
     }
 
-    ggml_tensor * inpL = build_inp_embd(model.tok_embd);
-    cb(inpL, "model.input_embed", -1);
-    ggml_build_forward_expand(gf, inpL);
-
     // the QSA layers share one set of k-pool inputs
     // the CUDA lightning indexer takes 32 or 64 heads, QSA has a few, so it scores with plain ops
     llm_graph_input_kpool * inp_kpool = nullptr;
@@ -504,12 +500,16 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     ggml_tensor * inp_out_ids = probe ? nullptr : build_inp_out_ids();
 
     // the wide residual starts as hc identical copies of the embedding
-    ggml_tensor * res_hc = ggml_repeat_4d(ctx0,
-            ggml_reshape_3d(ctx0, inpL, n_embd, 1, n_tokens),
-            n_embd, hc, n_tokens, 1);
-    cb(res_hc, "hc_init", -1);
-    // make sure hc_init is in the same graph split as the first layer (-sm tensor)
-    ggml_build_forward_expand(gf, res_hc);
+    ggml_tensor * res_hc = nullptr;
+    if (!params.router_source) {
+        auto * inpL = build_inp_embd(model.tok_embd);
+        cb(inpL, "model.input_embed", -1);
+        ggml_build_forward_expand(gf, inpL);
+        res_hc = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, inpL, n_embd, 1, n_tokens),
+                n_embd, hc, n_tokens, 1);
+        cb(res_hc, "hc_init", -1);
+        ggml_build_forward_expand(gf, res_hc);
+    }
 
     for (int il = 0; il < n_layer; ++il) {
         if (il == 0 && params.router_source) {
@@ -560,9 +560,9 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
             }
             store(conv, rs_conv);
             store(state, rs_state);
-            auto * logits = leaf("logits", 1, n_tokens);
-            auto * ids = leaf("ids", 1, n_tokens);
-            auto * ffn = build_layer_ffn(leaf("mixed", 1, n_tokens), 0, logits, ids);
+            res->resumed_weights = leaf("weights", 2, n_tokens);
+            res->resumed_ids = leaf("ids", 1, n_tokens);
+            auto * ffn = build_layer_ffn(leaf("mixed", 1, n_tokens), 0);
             auto * inject = params.router_source->router_boundary.count("inject") ? leaf("inject", 1, n_tokens) : nullptr;
             res_hc = build_cvec(build_hc_combine(leaf("residual", 2, n_tokens), ffn, inject, 0), 0);
             continue;
@@ -622,22 +622,22 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         cur = ffn_mix.cur;
 
         if (probe) {
-            // Keep only router dependencies. Conv and GDN stores are separate graph roots.
-            ggml_tensor * logits = build_lora_mm(model.layers[il].ffn_gate_inp, cur);
-            ggml_tensor * probs = ggml_soft_max(ctx0, logits);
-            auto * ids = ggml_cont(ctx0, ggml_argsort_top_k(ctx0, probs, n_expert_used));
-            ggml_set_name(ids, "router_probe_ids");
-            ggml_set_output(ids);
+            // State writes are separate roots. The transaction captures their
+            // values and commits only after the kept width is known.
             ggml_graph_clear(gf);
             if (stage) {
-                res->save_router_tensor(ctx0, "logits", logits);
+                build_layer_ffn(cur, il);
                 res->save_router_tensor(ctx0, "mixed", cur);
                 res->save_router_tensor(ctx0, "residual", res_hc);
                 res->save_router_tensor(ctx0, "inject", ffn_mix.inject);
-                res->router_boundary["ids"] = ids;
                 for (auto & item : res->router_boundary) ggml_build_forward_expand(gf, item.second);
+            } else {
+                auto * probs = ggml_soft_max(ctx0, build_lora_mm(model.layers[il].ffn_gate_inp, cur));
+                auto * ids = ggml_cont(ctx0, ggml_argsort_top_k(ctx0, probs, n_expert_used));
+                ggml_set_name(ids, "router_probe_ids");
+                ggml_set_output(ids);
+                ggml_build_forward_expand(gf, ids);
             }
-            ggml_build_forward_expand(gf, ids);
             return;
         }
         cur = build_layer_ffn(cur, il);
@@ -1315,7 +1315,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     return cur;
 }
 
-ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, const int il, ggml_tensor * router_logits, ggml_tensor * router_ids) {
+ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, const int il) {
     if (model.layers[il].ffn_gate_inp == nullptr) {
         cur = build_ffn(cur,
             model.layers[il].ffn_up,   NULL,
@@ -1338,7 +1338,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
             LLM_FFN_SILU, true,
             hparams.expert_weights_scale,
             LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
-            router_logits, model.layers[il].ffn_gate_up_exps, router_ids);
+            nullptr, model.layers[il].ffn_gate_up_exps);
+    if (res->stage_router) return cur;
     cb(moe_out, "ffn_moe_out", il);
 
     // shared experts, as in the Qwen3Next reference

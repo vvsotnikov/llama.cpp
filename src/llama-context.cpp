@@ -784,7 +784,6 @@ void llama_context::sched_reserve() {
 
     LLAMA_LOG_INFO("%s: reserving ...\n", __func__);
 
-    synchronize();
 
     const int64_t t_start_us = ggml_time_us();
 
@@ -1854,12 +1853,18 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
     auto gparams = graph_params(res, ubatch, mctx, gtype);
     if (!router_pending.empty()) {
-        if (gtype == LLM_GRAPH_TYPE_DEFAULT && router_graph && ubatch.token && ubatch.pos &&
+        auto * rec = static_cast<llama_memory_hybrid *>(memory.get())->get_mem_recr();
+        if (rec->edit_version == router_edit_version && gtype == LLM_GRAPH_TYPE_DEFAULT && router_graph && ubatch.token && ubatch.pos &&
                 ubatch.n_seqs_unq == 1 && ubatch.seq_id_unq[0] == router_seq &&
-                ubatch.n_tokens == router_pending.size() && ubatch.pos[0] == router_pos &&
+                ubatch.n_tokens == router_pending.size() && size_t(ubatch.n_pos) * ubatch.n_tokens == router_positions.size() &&
+                std::equal(router_positions.begin(), router_positions.end(), ubatch.pos) &&
                 std::equal(router_pending.begin(), router_pending.end(), ubatch.token)) {
             gparams.router_source = router_graph.get();
             gparams.router_epoch = router_epoch;
+        }
+        if (cparams.trace_router) {
+            LLAMA_LOG_INFO("router_resume seq=%d pos=%d rows=%u used=%d\n",
+                    router_seq, router_pos, ubatch.n_tokens, gparams.router_source != nullptr);
         }
         router_pending.clear();
     }
@@ -3328,8 +3333,9 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     return true;
 }
 
-llm_graph_cb llama_context::graph_get_cb() const {
-    return [&](const llama_ubatch & ubatch, ggml_tensor * cur, const char * name, int il) {
+llm_graph_cb llama_context::graph_get_cb(ggml_backend_sched_t target) const {
+    if (!target) target = sched.get();
+    return [this, target](const llama_ubatch & ubatch, ggml_tensor * cur, const char * name, int il) {
         if (il >= 0) {
             ggml_format_name(cur, "%s-%d", name, il);
         } else {
@@ -3346,7 +3352,7 @@ llm_graph_cb llama_context::graph_get_cb() const {
                 for (const auto & backend : backends) {
                     if (ggml_backend_get_device(backend.get()) == dev_layer) {
                         if (ggml_backend_supports_op(backend.get(), cur)) {
-                            ggml_backend_sched_set_tensor_backend(sched.get(), cur, backend.get());
+                            ggml_backend_sched_set_tensor_backend(target, cur, backend.get());
                         }
                     }
                 }
@@ -5305,7 +5311,7 @@ int llama_context::router_verify_prefix(const llama_batch_ext & batch, int budge
     params.sched = router_sched.get();
     params.n_outputs = 0;
     params.samplers.clear();
-    params.cb = nullptr;
+    params.cb = live ? graph_get_cb(router_sched.get()) : llm_graph_cb{};
     if (fresh || !router_graph->can_reuse(params)) {
         ++router_epoch;
         ggml_backend_sched_reset(router_sched.get());
@@ -5348,8 +5354,14 @@ int llama_context::router_verify_prefix(const llama_batch_ext & batch, int budge
             if (row && extra > budget) { keep = row; break; }
         }
         router_pending.assign(ub.token, ub.token + keep);
+        router_positions.clear();
+        for (uint32_t axis = 0; axis < ub.n_pos; ++axis) {
+            const llama_pos * first = ub.pos + size_t(axis) * ub.n_tokens;
+            router_positions.insert(router_positions.end(), first, first + keep);
+        }
         router_pos = ub.pos[0];
         router_seq = seq;
+        router_edit_version = rec->edit_version;
         return keep - 1;
     }
     int count = 0;

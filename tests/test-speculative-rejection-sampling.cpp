@@ -107,8 +107,18 @@ static int test_speculative_rejection_sampling(common_params & params, int n_tri
         const std::vector<std::vector<llama_token_data>> draft_q = { q };
         const std::vector<int> idxs = { -1, -1 };
 
+        // A route-dependent stop can inspect this proposal's value. The
+        // parent must still apply exactly the same rejection/residual draw.
+        common_sampler_ptr terminal_sampler(common_sampler_clone(smpl_verify.get()));
+        const auto terminal = common_sampler_sample_and_accept_n_rejection(
+                terminal_sampler.get(), ctx_tgt, {-1}, draft, draft_q, false, true);
         const std::vector<llama_token> result =
             common_sampler_sample_and_accept_n_rejection(smpl_verify.get(), ctx_tgt, idxs, draft, draft_q, false);
+        if (terminal.size() != 1 || result.empty() || terminal.front() != result.front()) {
+            LOG_ERR("terminal cut changed the parent's selection at trial %d\n", trial);
+            return 1;
+        }
+
 
         token_counts[result[0]]++;
     }

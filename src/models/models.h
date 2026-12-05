@@ -3213,7 +3213,7 @@ struct llama_model_qwen4exp : public llama_model_base {
 
         ggml_tensor * build_layer_ffn(
                     ggml_tensor * cur,
-                            int   il, ggml_tensor * router_logits = nullptr, ggml_tensor * router_ids = nullptr);
+                            int   il);
 
         ggml_tensor * build_norm_gated(
                     ggml_tensor * input,

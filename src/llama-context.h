@@ -299,7 +299,7 @@ private:
             const llama_memory_context_i * mctx,
                           llm_graph_type   gtype) const;
 
-    llm_graph_cb graph_get_cb() const;
+    llm_graph_cb graph_get_cb(ggml_backend_sched_t target = nullptr) const;
 
     // parameters defining the backend scheduler instance
     struct sched_params {
@@ -461,9 +461,11 @@ private:
     // Separate arenas give batches with and without outputs distinct CUDA graph cache keys.
     std::array<llm_graph_result_ptr, 2> gf_res_prev;
     std::vector<llama_token> router_pending;
+    std::vector<llama_pos> router_positions;
     llama_pos router_pos = -1;
     llama_seq_id router_seq = -1;
     uint64_t router_epoch = 0;
+    uint64_t router_edit_version = 0;
     llm_graph_result_ptr router_graph;
     ggml_backend_sched_ptr router_sched;
     llm_graph_result_ptr gf_res_reserve;

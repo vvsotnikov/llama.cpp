@@ -78,7 +78,10 @@ public:
     // per-seq rollback index
     std::vector<uint32_t> rs_idx;
 
-    // deferred commit: keep one state plane plus the inputs of the last ubatch, replay the accepted part in the next ubatch
+    // Invalidates transient verifier state across edits/restores between batches.
+    uint64_t edit_version = 0;
+
+    // Deferred commit keeps a state plane and replays the accepted pending inputs.
     bool rs_replay = false;
 
     void set_rs_idx(llama_seq_id seq_id, uint32_t idx);
