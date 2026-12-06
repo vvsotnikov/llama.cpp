@@ -501,8 +501,9 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
 
     // the wide residual starts as hc identical copies of the embedding
     ggml_tensor * res_hc = nullptr;
+    ggml_tensor * inpL = nullptr;
     if (!params.router_source) {
-        auto * inpL = build_inp_embd(model.tok_embd);
+        inpL = build_inp_embd(model.tok_embd);
         cb(inpL, "model.input_embed", -1);
         ggml_build_forward_expand(gf, inpL);
         res_hc = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, inpL, n_embd, 1, n_tokens),
@@ -626,6 +627,10 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
             // values and commits only after the kept width is known.
             ggml_graph_clear(gf);
             if (stage) {
+                // In the normal graph the embedding lookup precedes the state
+                // gathers. Preserve that order when rebuilding the boundary:
+                // a host embedding between GPU gathers splits the CUDA graph.
+                ggml_build_forward_expand(gf, inpL);
                 build_layer_ffn(cur, il);
                 res->save_router_tensor(ctx0, "mixed", cur);
                 res->save_router_tensor(ctx0, "residual", res_hc);
