@@ -636,7 +636,8 @@ kernel void kernel_qwen4_router_prefix(
     for (uint r = 1; r < p.offered; ++r) {
         if (lane < 8) seen |= words[r][lane];
         uint cost = simd_sum(popcount(seen & ~anchor));
-        if (p.budget != 0xffffffffu && cost > p.budget) break;
+        if (p.budget == 0xfffffffeu ? float(cost) > p.values[r]
+                : p.budget != 0xffffffffu && cost > p.budget) break;
         float value = p.values[r] - float(cost);
         if (p.budget != 0xffffffffu || value > best) {
             keep = r+1; extra = cost; best = value;

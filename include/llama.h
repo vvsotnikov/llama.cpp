@@ -5,6 +5,7 @@
 #include "ggml-cpu.h"
 #include "ggml-backend.h"
 #include "ggml-opt.h"
+#include "ggml-router.h"
 #include "gguf.h"
 
 #include <stddef.h>
@@ -1115,7 +1116,9 @@ extern "C" {
     // Decode an ordered single-sequence offer and return its physical output
     // width. Unsupported devices and layouts use the ordinary full offer.
     // prefix_values, when supplied, has one entry per offered row in units of
-    // extra experts. The device maximizes value minus the cumulative union.
+    // extra experts. GGML_ROUTER_PREFIX_LIMITS checks each cumulative bound
+    // in order and stops at the first excess. With another budget the device
+    // maximizes value minus the union, for fixed-action counterfactual tests.
     // extra is -1 when the native fallback handled the offer.
     LLAMA_API int32_t llama_router_decode(struct llama_context * ctx, const struct llama_batch_ext * batch,
             uint32_t cumulative_budget, const float * prefix_values, int32_t * retained, int32_t * extra);

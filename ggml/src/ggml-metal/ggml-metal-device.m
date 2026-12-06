@@ -725,6 +725,11 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline(ggml_meta
     return res;
 }
 
+static bool ggml_metal_router_enabled(void) {
+    const char * mode = getenv("LLAMA_SPEC_ROUTER_LIVE");
+    return mode && (strncmp(mode, "device", 6) == 0 || strcmp(mode, "joint-value") == 0 || strcmp(mode, "joint-confidence") == 0);
+}
+
 static char metal_router_mask_key;
 uint32_t ggml_metal_router_buffer_mask(void * pipeline) {
     return [objc_getAssociatedObject((id)pipeline, &metal_router_mask_key) unsignedIntValue];
@@ -796,9 +801,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_compile_pipeline(ggml_
 
         id<MTLDevice> device = ggml_metal_device_get_obj(lib->dev);
         id<MTLComputePipelineState> obj;
-        const char * mode = getenv("LLAMA_SPEC_ROUTER_LIVE");
-        const bool indirect = mode && (strncmp(mode, "device", 6) == 0 || strcmp(mode, "joint-value") == 0 || strcmp(mode, "joint-confidence") == 0);
-        if (indirect && [device supportsFamily:MTLGPUFamilyApple7]) {
+        if (ggml_metal_router_enabled() && [device supportsFamily:MTLGPUFamilyApple7]) {
             MTLComputePipelineDescriptor * desc = [MTLComputePipelineDescriptor new];
             desc.computeFunction = mtl_function;
             desc.label = base_func;
@@ -2320,8 +2323,17 @@ ggml_metal_buffer_t ggml_metal_buffer_map(ggml_metal_device_t dev, void * ptr, s
 
     const struct ggml_metal_device_props * props_dev = ggml_metal_device_get_props(dev);
 
+    size_t max_view = props_dev->max_buffer_size;
+    const size_t overlap = ((max_tensor_size + size_page - 1) / size_page + 1) * size_page;
+    const size_t indirect_view = 1ull << 32;
+    // Keep direct and indirect dispatches on the same Metal weight allocation.
+    // The existing overlap allows every tensor to fit in a single view.
+    if (size && ggml_metal_router_enabled() && max_view > indirect_view &&
+            overlap < indirect_view && (size - 1) / (indirect_view-overlap) < GGML_METAL_MAX_BUFFERS) {
+        max_view = indirect_view;
+    }
     // the buffer fits into the max buffer size allowed by the device
-    if (size_aligned <= props_dev->max_buffer_size) {
+    if (size_aligned <= max_view) {
         res->buffers[res->n_buffers].data  = ptr;
         res->buffers[res->n_buffers].size  = size;
         res->buffers[res->n_buffers].metal = nil;
@@ -2342,9 +2354,8 @@ ggml_metal_buffer_t ggml_metal_buffer_map(ggml_metal_device_t dev, void * ptr, s
     } else {
         // this overlap between the views will guarantee that the tensor with the maximum size will fully fit into
         // one of the views
-        const size_t size_ovlp = ((max_tensor_size + size_page - 1) / size_page + 1) * size_page; // round-up 2 pages just in case
-        const size_t size_step = props_dev->max_buffer_size - size_ovlp;
-        const size_t size_view = props_dev->max_buffer_size;
+        const size_t size_step = max_view - overlap;
+        const size_t size_view = max_view;
 
         for (size_t i = 0; i < size; i += size_step) {
             const size_t size_step_aligned = (i + size_view <= size) ? size_view : (size_aligned - i);

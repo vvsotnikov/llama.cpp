@@ -310,7 +310,7 @@ struct server_slot {
     llama_token router_terminal = LLAMA_TOKEN_NULL;
     std::optional<RouterCutTuner::Choice> router_choice;
     int64_t router_start = 0;
-    int router_device_budget = -1;
+    int64_t router_device_budget = -1;
     int router_extra = -1;
     std::optional<RouterValueTuner::Decision> router_value;
     std::optional<RouterHorizonTuner::Choice> router_horizon;
@@ -4050,7 +4050,9 @@ private:
             if (live && device_mode) {
                 slot.router_proposed = draft.size() + 1;
                 slot.router_kv = slot.prompt.tokens.pos_next();
-                if (value_mode && draft.size() <= 7 && slot.spec_draft_q.size() == draft.size()) {
+                const uint32_t planned = 1 + std::min(common_speculative_get_draft_params(spec.get(), slot.id).n_max,
+                        common_speculative_n_max(spec.get()));
+                if (value_mode && planned <= 8 && slot.router_proposed <= planned && slot.spec_draft_q.size() == draft.size()) {
                     RouterValueTuner::Values confidence{};
                     for (size_t j = 0; j < draft.size(); ++j) {
                         slot.router_proposals[j] = draft[j];
@@ -4060,13 +4062,14 @@ private:
                         if (it != distribution.end()) confidence[j] = it->p;
                     }
                     slot.router_value = value_tuner.choose(slot.router_kv, slot.router_proposed,
-                            confidence, router_live == "device-value" || router_live == "device-fast" || router_live == "joint-value");
+                            confidence, router_live == "device-value" || router_live == "device-fast" || router_live == "joint-value",
+                            planned);
                     auto & decision = *slot.router_value;
                     if (direct_mode && !decision.explore) {
                         decision.direct_width = decision.certain_width(llama_model_n_expert_used(llama_get_model(ctx_tgt)));
                     }
                     if (decision.direct_width == 0) {
-                        slot.router_device_budget = 0;
+                        slot.router_device_budget = GGML_ROUTER_PREFIX_LIMITS;
                     } else if (decision.direct_width < slot.router_proposed) {
                         const size_t proposals = decision.direct_width - 1;
                         slot.router_terminal = draft[proposals];

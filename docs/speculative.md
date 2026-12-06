@@ -513,7 +513,9 @@ same boundary and physical suffix widths into an indirect command buffer. The
 first router writes the selected range and sparse-attention inputs on the GPU.
 One submission executes the boundary and that range. The server reads the
 width when it consumes the logits. The first use of a geometry constructs the
-indirect commands. Include that cost when measuring short requests. Enable
+indirect commands. Native and indirect kernels bind the same mapped weight
+views, with offsets representable by indirect commands. Include plan construction
+when measuring short requests. Enable
 device verification through the server environment before loading the model.
 
 For a single warm Qwen4 sequence, the optional
@@ -544,12 +546,11 @@ router weights, and a distinct write witness for each possible suffix.
 
 ## Experimental Qwen4 live first-router cutoff
 
-The single-slot server can retain a variable-length prefix of the current speculative block.
-It runs the target through its first MoE router once. It copies the selected expert IDs
-to the host, selects the retained prefix, and resumes the target immediately before the
-first expert computation. The continuation consumes the original routing weights and
-recurrent inputs. The boundary gathers convolution history on its storage device when
-that backend supports the gather. Its physical row count includes the anchor. When a cut discards a
+The single-slot server runs the offered rows through the first target MoE router
+once. In device modes the router chooses the physical width and continues before
+the first expert in the same GPU submission. The synchronous reference reads
+the expert IDs on the host. Both paths use the original routing weights and
+recurrent inputs. The retained row count includes the anchor. When a cut discards a
 proposal's input row, the sampler can still check that proposal with its parent's logits
 and draft probability. The resulting token becomes the next anchor.
 
@@ -560,7 +561,7 @@ Set `LLAMA_SPEC_ROUTER_LIVE` on a server with `-np 1` and `--spec-type draft-mtp
 |---|---|
 | `device=N` | Counts the cumulative union beyond the anchor on the GPU and tail-launches the longest affordable prefix. A fixed budget can be checked against `cumulative=N` using the same sampler and input. |
 | `device-auto` | Tunes native proposal lengths and cumulative budgets from committed tokens per elapsed cycle on this device. |
-| `device-value` | Measures target time by physical width and the cost per additional expert from within-width timing variation. The first router maximizes predicted committed-token value minus target cost for each prefix. |
+| `device-value` | Measures target time by physical width and the cost per additional expert from within-width timing variation. At each candidate row the first router compares the cumulative extra experts with the fitted value of this prefix over the anchor. It stops at the first excess. A later proposal can never reopen a closed prefix. |
 | `device-fast` | Uses the same value score. If a width wins for every feasible expert union, submits that physical width directly using native verification. Exploration and ambiguous decisions still use the first router. |
 | `device-fast-confidence` | Runs the same direct-dispatch control using draft confidence alone. |
 | `joint-value` | Learns the real proposal depth before drafting. For each depth, native execution competes with the value policy using time from drafting through commit. The controller conditions its estimates on the last observable first-proposal match. |

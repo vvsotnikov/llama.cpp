@@ -72,6 +72,7 @@ struct ggml_router_bank {
     NSMutableSet *resources;
     id<MTLResource> *resource_array;
     NSUInteger resource_count, prefix_count;
+    id residency;
     struct ggml_metal_buffer_id inputs[8];
 };
 
@@ -203,6 +204,22 @@ bool ggml_metal_router_seal(struct ggml_router_bank *bank) {
         bank->resource_count = bank->resources.count;
         bank->resource_array = calloc(bank->resource_count,sizeof(*bank->resource_array));
         [bank->resources.allObjects getObjects:bank->resource_array range:NSMakeRange(0,bank->resource_count)];
+#if __has_include(<Metal/MTLResidencySet.h>)
+        if (@available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, *)) {
+            if (windows.count) {
+                MTLResidencySetDescriptor *rd = [[MTLResidencySetDescriptor new] autorelease];
+                rd.initialCapacity = bank->resource_count + 1;
+                NSError *error = nil;
+                bank->residency = [dev newResidencySetWithDescriptor:rd error:&error];
+                if (bank->residency) {
+                    [bank->residency addAllocations:bank->resource_array count:bank->resource_count];
+                    [bank->residency addAllocation:bank->list];
+                    [bank->residency commit];
+                    [ggml_metal_device_get_queue(bank->ctx->dev) addResidencySet:bank->residency];
+                }
+            }
+        }
+#endif
         [bank->tapes removeAllObjects];
         return true;
     }
@@ -211,7 +228,8 @@ bool ggml_metal_router_seal(struct ggml_router_bank *bank) {
 enum ggml_status ggml_metal_router_execute(struct ggml_router_bank *bank, uint32_t budget, const float *values) {
     @autoreleasepool {
         struct ggml_metal_router_params *p = bank->parameters.contents;
-        p->budget = values ? UINT32_MAX : MIN(budget, UINT32_MAX-1);
+        p->budget = values ? (budget == GGML_ROUTER_PREFIX_LIMITS ? budget : UINT32_MAX)
+                           : MIN(budget, GGML_ROUTER_PREFIX_LIMITS - 1);
         if (values) memcpy(p->values,values,p->offered*sizeof(*values));
         memset(bank->choice.contents,0,16);
         id<MTLCommandQueue> queue = ggml_metal_device_get_queue(bank->ctx->dev);
@@ -222,7 +240,8 @@ enum ggml_status ggml_metal_router_execute(struct ggml_router_bank *bank, uint32
         [enc executeCommandsInBuffer:bank->list withRange:NSMakeRange(0,bank->prefix_count)];
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         [enc executeCommandsInBuffer:bank->list indirectBuffer:bank->choice indirectBufferOffset:0];
-        [enc endEncoding]; [cb commit];
+        [enc endEncoding];
+        [cb commit];
         [bank->ctx->cmd_bufs_ext addObject:cb]; bank->ctx->cmd_buf_last = [cb retain];
         return GGML_STATUS_SUCCESS;
     }
@@ -234,6 +253,14 @@ int ggml_metal_router_finish(const struct ggml_router_bank *bank, int *extra) {
 }
 void ggml_metal_router_destroy(struct ggml_router_bank *bank) {
     if (!bank) return;
+#if __has_include(<Metal/MTLResidencySet.h>)
+    if (@available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, *)) {
+        if (bank->residency) {
+            [ggml_metal_device_get_queue(bank->ctx->dev) removeResidencySet:bank->residency];
+            [bank->residency release];
+        }
+    }
+#endif
     [bank->list release]; [bank->parameters release]; [bank->choice release]; [bank->constants release];
     [bank->selector release]; [bank->resources release]; [bank->tapes release];
     free(bank->resource_array); free(bank);

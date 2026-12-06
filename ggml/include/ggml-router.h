@@ -1,6 +1,9 @@
 #pragma once
 #include "ggml-backend.h"
 
+// With a values array, each bound limits the cumulative union outside the anchor.
+#define GGML_ROUTER_PREFIX_LIMITS (UINT32_MAX - 1u)
+
 // Optional single-device Qwen4 verification procedures. The last graph is the
 // ordinary wide suffix. The other allocated graphs specialize its row count.
 // Tensors and their storage outlive the plan. Call finish after synchronizing

@@ -1105,16 +1105,21 @@ static void test_router_value(testing & t) {
     t.assert_true("eight extra experts cost too much", premium < 8);
     const auto blind = learner.choose(46, 2, confidence, false);
     t.assert_true("control forces a route-independent width",
-            std::abs(blind.values[1] - blind.values[0]) > 8);
+            blind.values[1] < 0 || blind.values[1] >= 8);
     t.assert_equal("router needed near crossover", 0u, scored.certain_width(8));
     t.assert_true("blind decision has a certain width", blind.certain_width(8) != 0);
     RouterValueTuner::Decision edge{0, 3};
     edge.values = {0, 7, 16};
-    t.assert_equal("tie with anchor prevents bypass", 0u, edge.certain_width(8));
-    edge.values[2] += 1;
-    t.assert_equal("full width dominates every possible union", 3u, edge.certain_width(8));
-    edge.values = {3, 12, 12};
-    t.assert_equal("interior width wins with tied later score", 2u, edge.certain_width(8));
+    t.assert_equal("later generosity cannot override an uncertain first bound", 0u, edge.certain_width(8));
+    edge.values[1] = 8;
+    t.assert_equal("all possible cumulative unions fit", 3u, edge.certain_width(8));
+    edge.values = {0, 8, -1};
+    t.assert_equal("first unaffordable prefix fixes the width", 2u, edge.certain_width(8));
+    edge.values = {0, -1, 1000};
+    t.assert_equal("a future confident token cannot reopen the prefix", 1u, edge.certain_width(8));
+    auto clipped = learner.choose(46, 1, confidence, true, 2);
+    t.assert_equal("early end of offer uses the pre-draft learner", scored.key, clipped.key);
+    t.assert_true("early end preserves exploration decision", clipped.explore == scored.explore);
     for (const auto * mode : {"joint-native", "joint-value", "joint-confidence"}) {
         t.assert_true("joint mode selects the draft horizon", RouterHorizonTuner::enabled(mode));
     }

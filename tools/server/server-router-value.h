@@ -23,40 +23,42 @@ public:
         uint32_t direct_width = 0;
 
         uint32_t certain_width(uint32_t top_k) const {
-            // C[j] is the cumulative union outside the anchor. For i < j,
-            // 0 <= C[j]-C[i] <= (j-i)*top_k. Pick the shorter row on ties.
-            const auto first = values.begin();
-            const uint32_t best = std::max_element(first, first + width) - first;
-            for (uint32_t i = 0; i < best; ++i) {
-                if (values[best] - values[i] <= (best-i)*top_k) return 0;
+            // A later proposal cannot change an earlier stopping decision.
+            // At row j the cumulative union lies in [0, j*top_k].
+            for (uint32_t j = 1; j < width; ++j) {
+                if (values[j] < 0) return j;
+                if (values[j] < j*top_k) return 0;
             }
-            return best + 1;
+            return width;
         }
     };
 
-    Decision choose(uint32_t position, uint32_t width, const Values & confidence, bool use_experts) {
-        const uint64_t key = (uint64_t(position / 256) << 4) | width;
+    Decision choose(uint32_t position, uint32_t width, const Values & confidence, bool use_experts,
+                    uint32_t planned_width = 0) {
+        // The drafter can stop on the sampled path. Use the pre-draft horizon
+        // for the learner and exploration, then truncate its rule to the offer.
+        if (!planned_width) planned_width = width;
+        const uint64_t key = (uint64_t(position / 256) << 4) | planned_width;
         Decision decision{key, width, {}, confidence};
         auto & cell = cells[key];
         uint32_t fewest = 0;
-        for (uint32_t row = 1; row < width; ++row) {
+        for (uint32_t row = 1; row < planned_width; ++row) {
             if (cell.rows[row].visits < cell.rows[fewest].visits) fewest = row;
         }
         // Give each physical width actual timing samples on this device.
         if (cell.rows[fewest].visits < 3 || cell.cycles % 32 == 0) {
             decision.explore = true;
-            decision.values[fewest] = 1024;
+            for (uint32_t i = 0; i < width; ++i) decision.values[i] = i <= fewest ? 1024.f : -1.f;
             return decision;
         }
         double covariance = 0, variance = 0;
-        for (uint32_t i = 0; i < width; ++i) {
+        for (uint32_t i = 0; i < planned_width; ++i) {
             covariance += cell.rows[i].cross;
             variance += cell.rows[i].squares;
         }
         const double us_per_expert = use_experts && variance > 0 ? std::max(0.0, covariance / variance) : 0;
         const double us_per_token = cell.cycle_us / cell.tokens;
         double reach = 1, commits = 1;
-        uint32_t best = 0;
         std::array<double, 8> values{};
         for (uint32_t row = 0; row < width; ++row) {
             if (row > 0) {
@@ -68,15 +70,14 @@ public:
             }
             const auto & costs = cell.rows[row];
             values[row] = commits*us_per_token - costs.mean_us + us_per_expert*costs.mean_extra;
-            if (values[row] > values[best]) best = row;
+
         }
-        if (us_per_expert > 0) {
-            for (uint32_t i = 0; i < width; ++i) {
-                decision.values[i] = float((values[i] - values[best]) / us_per_expert);
-            }
-        } else {
-            // A fixed width uses the same first-router graph as the expert arm.
-            decision.values[best] = 1024;
+        for (uint32_t i = 1; i < width; ++i) {
+            // Expected value of verifying this prefix relative to the anchor.
+            // Its evidence includes only proposal tokens through row i.
+            const double premium = values[i] - values[0];
+            decision.values[i] = us_per_expert > 0 ? float(premium/us_per_expert)
+                                                   : (premium > 0 ? 1024.f : -1.f);
         }
         return decision;
     }

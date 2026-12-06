@@ -1,6 +1,7 @@
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cuda-router.h"
+#include "ggml-router.h"
 
 #include <algorithm>
 #include <array>
@@ -206,12 +207,18 @@ int main() {
     }
     // Actual cumulative costs are 0, 0, 1, 1, 2. Check tied values, each
     // physical width, and a hard cap through the same scored executable.
-    for (int force = -2; force < rows; ++force) {
+    for (int force = -3; force < rows; ++force) {
         scores data{{0, 0, 1, 1, 2}, 99};
         if (force >= 0) data.value[force] += 10;
         std::array<uint32_t, rows + 2> result{};
-        result[0] = force == -2 ? 1u : UINT32_MAX;
-        const int chosen = force == -2 ? 4 : force < 0 ? 1 : force + 1;
+        if (force == -3) {
+            // Row two exceeds its cumulative limit. Later high values must
+            // never reopen the prefix after observing future sampled tokens.
+            data.value[2] = 0;
+            data.value[3] = data.value[4] = 1024;
+        }
+        result[0] = force == -3 ? GGML_ROUTER_PREFIX_LIMITS : force == -2 ? 1u : UINT32_MAX;
+        const int chosen = force == -3 ? 2 : force == -2 ? 4 : force < 0 ? 1 : force + 1;
         cuda_check(cudaMemcpyAsync(gpu, &input, sizeof(input), cudaMemcpyHostToDevice, stream));
         cuda_check(cudaMemcpyAsync(scored, &data, sizeof(data), cudaMemcpyHostToDevice, stream));
         cuda_check(cudaMemcpyAsync(device, result.data(), sizeof(result), cudaMemcpyHostToDevice, stream));
