@@ -30,7 +30,12 @@ int main() {
         ggml_backend_reg_get_proc_address(reg, "ggml_cuda_router_plan_create"));
     auto destroy = reinterpret_cast<ggml_cuda_router_plan_destroy_fn>(
         ggml_backend_reg_get_proc_address(reg, "ggml_cuda_router_plan_destroy"));
-    if (!capture || !create || !destroy) return 77;
+    auto create_qsa = reinterpret_cast<ggml_cuda_router_plan_create_qsa_fn>(
+        ggml_backend_reg_get_proc_address(reg, "ggml_cuda_router_plan_create_qsa"));
+    auto launch = reinterpret_cast<ggml_cuda_router_launch_fn>(
+        ggml_backend_reg_get_proc_address(reg, "ggml_cuda_router_launch"));
+    if (!capture || !create) return 77;
+    check(destroy && create_qsa && launch, "CUDA router graph procedures missing");
 
     auto backend = ggml_backend_dev_init(ggml_backend_reg_dev_get(reg, 0), nullptr);
     check(backend, "CUDA backend initialization failed");
@@ -98,6 +103,44 @@ int main() {
     ggml_cuda_router_plan * plan;
     cudaGraphExec_t executable;
     cuda_check(create(prefix, router, tails.data(), rows, device, device + 1, stream, &plan, &executable));
+    struct attention_inputs {
+        int32_t positions[rows*4];
+        int32_t pool_positions[8];
+        int32_t new_members[8];
+        int64_t reps[2];
+        int32_t cells[4];
+        int32_t members[16];
+        int64_t slots[rows];
+        uint16_t mask[rows*4];
+    } input{};
+    static_assert(rows == 5, "pool transitions in this fixture occur on rows zero and four");
+    for (int i = 0; i < rows*4; ++i) input.positions[i] = 100 + i;
+    for (int i = 0; i < 8; ++i) {
+        input.pool_positions[i] = 200 + i;
+        input.new_members[i] = 30 + i;
+    }
+    input.reps[0] = 20;
+    input.reps[1] = 27;
+    const int64_t slots[] = {20, 12, 22, 13, 27};
+    std::copy_n(slots, rows, input.slots);
+    for (int i = 0; i < 4; ++i) input.cells[i] = 10 + i;
+    for (int i = 0; i < 16; ++i) input.members[i] = i;
+    for (int row = 0; row < rows; ++row) {
+        for (int j = 0; j < 4; ++j) input.mask[4*row + j] = j < (row == 4 ? 3 : 2) ? 0 : 0xfc00;
+    }
+    attention_inputs * gpu = nullptr;
+    cuda_check(cudaMalloc(reinterpret_cast<void **>(&gpu), sizeof(input)));
+    const ggml_cuda_router_qsa qsa = {
+        gpu->positions, gpu->pool_positions, gpu->new_members, gpu->reps,
+        gpu->cells, gpu->members, gpu->slots, gpu->mask, 4, 100, 9, {1, 1, 1, 2, 2},
+    };
+    ggml_cuda_router_plan * qsa_plan;
+    cudaGraphExec_t qsa_exec;
+    auto oversized = qsa;
+    oversized.new_pool_rows[0] = 2;
+    check(create_qsa(prefix, router, tails.data(), rows, device, device + 1, &oversized, stream, &qsa_plan, &qsa_exec)
+            == cudaErrorInvalidValue && !qsa_plan && !qsa_exec, "oversized warm pool list accepted");
+    cuda_check(create_qsa(prefix, router, tails.data(), rows, device, device + 1, &qsa, stream, &qsa_plan, &qsa_exec));
     for (auto tail : tails) cuda_check(cudaGraphDestroy(tail));
     cuda_check(cudaGraphDestroy(prefix));
 
@@ -118,6 +161,37 @@ int main() {
         ggml_backend_tensor_get(weights, actual.data(), 0, sizeof(actual));
         check(actual == expected, "native routing weights changed");
     }
+    for (uint32_t budget = 0; budget < 3; ++budget) {
+        const int keep = expected_width[budget];
+        auto wanted = input;
+        if (keep < rows) {
+            for (int axis = 0; axis < 4; ++axis) {
+                for (int i = 0; i < keep; ++i) wanted.positions[axis*keep + i] = input.positions[axis*rows + i];
+            }
+            const int count = qsa.new_pool_rows[keep - 1];
+            for (int i = 0; i < 4; ++i) {
+                wanted.pool_positions[i*count] = input.pool_positions[2*i];
+                if (count == 2) {
+                    wanted.pool_positions[i*count + 1] = 0;
+                    wanted.new_members[4 + i] = qsa.padding_cell;
+                }
+                wanted.members[8 + i] = qsa.missing_cell;
+            }
+            if (count == 2) wanted.reps[1] = qsa.padding_cell;
+            wanted.cells[2] = input.slots[0];
+        }
+        cuda_check(cudaMemcpyAsync(gpu, &input, sizeof(input), cudaMemcpyHostToDevice, stream));
+        cuda_check(cudaMemcpyAsync(device, &budget, sizeof(budget), cudaMemcpyHostToDevice, stream));
+        cuda_check(cudaStreamSynchronize(stream));
+        cuda_check(launch(backend, qsa_exec));
+        ggml_backend_synchronize(backend);
+        attention_inputs got{};
+        cuda_check(cudaMemcpyAsync(&got, gpu, sizeof(got), cudaMemcpyDeviceToHost, stream));
+        cuda_check(cudaStreamSynchronize(stream));
+        check(std::memcmp(&wanted, &got, sizeof(got)) == 0, "incorrect selected QSA metadata");
+    }
+    destroy(qsa_plan);
+    cuda_check(cudaFree(gpu));
     destroy(plan);
     cuda_check(cudaFree(device));
     cuda_check(cudaStreamDestroy(stream));

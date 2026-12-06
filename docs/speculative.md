@@ -506,6 +506,20 @@ or draft-feature outputs change. Each in-flight request needs exclusive
 workspace and a result word. The `llama-server` settings in the following
 section exercise the earlier host-selected path.
 
+For a single warm Qwen4 sequence, the optional
+`ggml_cuda_router_plan_create_qsa` procedure lets the suffixes share the
+offered-width sparse-attention inputs. The caller supplies four-member pools,
+their FP16 visibility masks, the cache sentinel, the safe padding cell and the
+allocated new-pool row count at each width. In the first router, the deciding
+warp repacks the position planes and replaces omitted pool members and
+representatives with the native padding values. Keeping the full offer takes
+the existing inputs directly. Regenerate the wide inputs for each new offer
+and check that all suffixes share the same padded pool count and KV extent.
+Use ordinary verification while an offer straddles layouts. Rebuild when graph
+shapes, cache storage or input addresses change. The optional
+`ggml_cuda_router_launch` procedure submits the plan on the context's CUDA
+backend stream, ordering it with native input uploads and output reads.
+
 With a CUDA device, CUDA toolkit 12.8 or later and CUDA graphs enabled, run:
 
 ```sh

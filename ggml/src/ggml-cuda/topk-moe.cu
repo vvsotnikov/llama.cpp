@@ -376,12 +376,82 @@ __global__ void topk_moe_cuda(const float *         logits,
 }
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 12080
+static __device__ int visible_pools(const uint16_t * mask, int count) {
+    int begin = 0;
+    while (begin < count) {
+        const int middle = begin + (count - begin)/2;
+        if (mask[middle] == 0) {
+            begin = middle + 1;
+        } else {
+            count = middle;
+        }
+    }
+    return begin;
+}
+
+static __device__ void trim_qsa_inputs(const ggml_cuda_router_qsa & qsa, int keep, int offered) {
+    if (keep == offered) {
+        return;
+    }
+    const int lane = threadIdx.x;
+    const int narrow = qsa.new_pool_rows[keep - 1];
+    const int wide   = qsa.new_pool_rows[offered - 1];
+
+    // Read all source planes before any lane repacks the same storage.
+    const int32_t pos = lane < 4*keep ? qsa.positions[(lane/keep)*offered + lane%keep] : 0;
+    int64_t rep = 0;
+    int32_t member = 0;
+    int32_t pool_pos = 0;
+    if (lane < 4*narrow) {
+        const int pool = lane/4;
+        rep = qsa.new_pool_reps[pool];
+        bool omitted = false;
+        for (int row = keep; row < offered; ++row) {
+            omitted |= rep == qsa.offer_cells[row];
+        }
+        member   = omitted ? qsa.padding_cell : qsa.new_pool_members[lane];
+        pool_pos = omitted ? 0 : qsa.new_pool_positions[(lane%4)*wide + pool];
+        if (omitted) {
+            rep = qsa.padding_cell;
+        }
+    }
+
+    int first = 0;
+    int last  = 0;
+    if (lane == 0) {
+        first = visible_pools(qsa.pool_mask + size_t(keep - 1)*qsa.n_pools, qsa.n_pools);
+        last  = visible_pools(qsa.pool_mask + size_t(offered - 1)*qsa.n_pools, qsa.n_pools);
+    }
+    first = __shfl_sync(0xffffffff, first, 0);
+    last  = __shfl_sync(0xffffffff, last, 0);
+    __syncwarp();
+
+    if (lane < 4*keep) {
+        qsa.positions[lane] = pos;
+    }
+    if (lane < 4*narrow) {
+        qsa.new_pool_members[lane] = member;
+        qsa.new_pool_positions[(lane%4)*narrow + lane/4] = pool_pos;
+        if (lane%4 == 0) {
+            qsa.new_pool_reps[lane/4] = rep;
+        }
+    }
+    for (int i = lane; i < (last - first)*4; i += warpSize) {
+        qsa.pool_members[4*first + i] = qsa.missing_cell;
+        if (i%4 == 0) {
+            qsa.pool_cells[first + i/4] = qsa.offer_cells[0];
+        }
+    }
+    __syncwarp();
+}
+
 // One warp per candidate row. Every warp reaches the fence, including the
 // unused warps when the offer is shorter than the block.
+template<bool with_qsa>
 static __global__ void topk_moe_prefix_cuda(const float * logits, float * weights, int32_t * ids, float * bias,
                                             int n_rows, int n_expert_used, float clamp_val, float scale_val,
                                             topk_moe_config config, const uint32_t * budget, uint32_t * retained,
-                                            const cudaGraphExec_t * suffix) {
+                                            const cudaGraphExec_t * suffix, ggml_cuda_router_qsa qsa) {
     topk_moe_row<256, false>(logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
     __syncthreads();
     if (threadIdx.y != 0) {
@@ -405,6 +475,9 @@ static __global__ void topk_moe_prefix_cuda(const float * logits, float * weight
             break;
         }
     }
+    if constexpr (with_qsa) {
+        trim_qsa_inputs(qsa, keep, n_rows);
+    }
     if (threadIdx.x == 0) {
         // The tail starts after all boundary work and completes before the
         // parent graph retires. Zero is reserved for a failed device launch.
@@ -413,7 +486,7 @@ static __global__ void topk_moe_prefix_cuda(const float * logits, float * weight
 }
 
 static cudaError_t ggml_cuda_bind_router_prefix(cudaGraphNode_t node, int offered, const uint32_t * budget,
-                                         uint32_t * retained, const cudaGraphExec_t * suffix) {
+                                         uint32_t * retained, const cudaGraphExec_t * suffix, const ggml_cuda_router_qsa * qsa) {
     cudaKernelNodeParams params{};
     cudaError_t status = cudaGraphKernelNodeGetParams(node, &params);
     if (status != cudaSuccess) {
@@ -439,12 +512,15 @@ static cudaError_t ggml_cuda_bind_router_prefix(cudaGraphNode_t node, int offere
         *static_cast<const int *>(params.kernelParams[5]) != 8) {
         return cudaErrorInvalidValue;
     }
-    void * args[12];
+    ggml_cuda_router_qsa layout = qsa ? *qsa : ggml_cuda_router_qsa{};
+    void * args[13];
     std::copy_n(params.kernelParams, 9, args);
     args[9] = &budget;
     args[10] = &retained;
     args[11] = &suffix;
-    params.func = reinterpret_cast<void *>(topk_moe_prefix_cuda);
+    args[12] = &layout;
+    params.func = qsa ? reinterpret_cast<void *>(topk_moe_prefix_cuda<true>) :
+                        reinterpret_cast<void *>(topk_moe_prefix_cuda<false>);
     params.kernelParams = args;
     return cudaGraphKernelNodeSetParams(node, &params);
 }
@@ -465,14 +541,29 @@ struct ggml_cuda_router_plan {
     }
 };
 
-cudaError_t ggml_cuda_router_plan_create(cudaGraph_t prefix, cudaGraphNode_t router, const cudaGraph_t * suffix,
-                                         int offered, const uint32_t * budget, uint32_t * retained, cudaStream_t stream,
-                                         ggml_cuda_router_plan ** plan, cudaGraphExec_t * executable) {
+static cudaError_t create_router_plan(cudaGraph_t prefix, cudaGraphNode_t router, const cudaGraph_t * suffix,
+                                      int offered, const uint32_t * budget, uint32_t * retained,
+                                      const ggml_cuda_router_qsa * qsa, cudaStream_t stream,
+                                      ggml_cuda_router_plan ** plan, cudaGraphExec_t * executable) {
     if (!plan || !executable) return cudaErrorInvalidValue;
     *plan = nullptr;
     *executable = nullptr;
     if (!prefix || !router || !suffix || !budget || !retained || offered < 1 || offered > TOPK_MOE_ROWS_PER_BLOCK) {
         return cudaErrorInvalidValue;
+    }
+    if (qsa) {
+        if (!qsa->positions || !qsa->new_pool_positions || !qsa->new_pool_members || !qsa->new_pool_reps ||
+            !qsa->pool_cells || !qsa->pool_members || !qsa->offer_cells || !qsa->pool_mask ||
+            qsa->n_pools < 1 || qsa->missing_cell < 1 || qsa->padding_cell < 0 ||
+            qsa->padding_cell >= qsa->missing_cell) {
+            return cudaErrorInvalidValue;
+        }
+        int previous = 0;
+        for (int i = 0; i < offered; ++i) {
+            const int count = qsa->new_pool_rows[i];
+            if (count < 1 || count < previous || count > (i + 1)/4 + 1) return cudaErrorInvalidValue;
+            previous = count;
+        }
     }
     std::unique_ptr<ggml_cuda_router_plan> result(new (std::nothrow) ggml_cuda_router_plan);
     if (!result) return cudaErrorMemoryAllocation;
@@ -485,7 +576,7 @@ cudaError_t ggml_cuda_router_plan_create(cudaGraph_t prefix, cudaGraphNode_t rou
     const size_t bytes = offered * sizeof(cudaGraphExec_t);
     status = cudaMalloc(&result->table, bytes);
     if (status != cudaSuccess) return status;
-    status = ggml_cuda_bind_router_prefix(copy, offered, budget, retained, result->table);
+    status = ggml_cuda_bind_router_prefix(copy, offered, budget, retained, result->table, qsa);
     if (status != cudaSuccess) return status;
     for (int i = 0; i < offered; ++i) {
         if (!suffix[i]) return cudaErrorInvalidValue;
@@ -508,6 +599,20 @@ cudaError_t ggml_cuda_router_plan_create(cudaGraph_t prefix, cudaGraphNode_t rou
     *executable = result->exec;
     *plan = result.release();
     return cudaSuccess;
+}
+
+cudaError_t ggml_cuda_router_plan_create(cudaGraph_t prefix, cudaGraphNode_t router, const cudaGraph_t * suffix,
+                                         int offered, const uint32_t * budget, uint32_t * retained, cudaStream_t stream,
+                                         ggml_cuda_router_plan ** plan, cudaGraphExec_t * executable) {
+    return create_router_plan(prefix, router, suffix, offered, budget, retained, nullptr, stream, plan, executable);
+}
+
+cudaError_t ggml_cuda_router_plan_create_qsa(cudaGraph_t prefix, cudaGraphNode_t router, const cudaGraph_t * suffix,
+                                             int offered, const uint32_t * budget, uint32_t * retained,
+                                             const ggml_cuda_router_qsa * qsa, cudaStream_t stream,
+                                             ggml_cuda_router_plan ** plan, cudaGraphExec_t * executable) {
+    if (!qsa) return cudaErrorInvalidValue;
+    return create_router_plan(prefix, router, suffix, offered, budget, retained, qsa, stream, plan, executable);
 }
 
 void ggml_cuda_router_plan_destroy(ggml_cuda_router_plan * plan) {
