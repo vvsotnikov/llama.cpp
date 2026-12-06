@@ -562,6 +562,7 @@ struct ggml_cuda_router_plan {
     cudaGraphExec_t exec = nullptr;
     std::array<cudaGraphExec_t, TOPK_MOE_ROWS_PER_BLOCK> tails{};
     cudaGraphExec_t * table = nullptr;
+    int offered = 0;
 
     ~ggml_cuda_router_plan() {
         if (exec) cudaGraphExecDestroy(exec);
@@ -573,15 +574,46 @@ struct ggml_cuda_router_plan {
     }
 };
 
+// Install only missing executables. The shared table has a stable address in
+// the parent graph. Previously installed widths keep their executable handles.
+static cudaError_t install_router_tails(ggml_cuda_router_plan * plan, const cudaGraph_t * suffix,
+                                        int begin, int end, bool upload_parent, cudaStream_t stream) {
+    if (!plan || !suffix || begin < 0 || begin >= end || end > plan->offered) return cudaErrorInvalidValue;
+    ggml_cuda_router_plan pending;
+    auto table = plan->tails;
+    for (int i = begin; i < end; ++i) {
+        if (table[i] || !suffix[i]) return cudaErrorInvalidValue;
+        const auto status = cudaGraphInstantiate(&pending.tails[i], suffix[i], cudaGraphInstantiateFlagDeviceLaunch);
+        if (status != cudaSuccess) return status;
+        table[i] = pending.tails[i];
+    }
+    cudaError_t status = cudaSuccess;
+    for (int i = begin; i < end && status == cudaSuccess; ++i) status = cudaGraphUpload(pending.tails[i], stream);
+    if (status == cudaSuccess && upload_parent) status = cudaGraphUpload(plan->exec, stream);
+    if (status == cudaSuccess) {
+        status = cudaMemcpyAsync(plan->table, table.data(), plan->offered * sizeof(table[0]), cudaMemcpyHostToDevice, stream);
+    }
+    const cudaError_t done = cudaStreamSynchronize(stream);
+    if (status != cudaSuccess) return status;
+    if (done != cudaSuccess) return done;
+    for (int i = begin; i < end; ++i) std::swap(plan->tails[i], pending.tails[i]);
+    return cudaSuccess;
+}
+
+cudaError_t ggml_cuda_router_plan_add_tails(ggml_cuda_router_plan * plan, const cudaGraph_t * suffix,
+        int begin, int end, cudaStream_t stream) {
+    return install_router_tails(plan, suffix, begin, end, false, stream);
+}
+
 static cudaError_t create_router_plan(cudaGraph_t prefix, cudaGraphNode_t router, const cudaGraph_t * suffix,
                                       int offered, const uint32_t * budget, uint32_t * retained,
                                       const ggml_cuda_router_qsa * qsa, cudaStream_t stream,
                                       ggml_cuda_router_plan ** plan, cudaGraphExec_t * executable,
-                                      const float * values = nullptr, uint32_t * selected_cost = nullptr) {
+                                      const float * values = nullptr, uint32_t * selected_cost = nullptr, int first_width = 1) {
     if (!plan || !executable) return cudaErrorInvalidValue;
     *plan = nullptr;
     *executable = nullptr;
-    if (!prefix || !router || !suffix || !budget || !retained || offered < 1 || offered > TOPK_MOE_ROWS_PER_BLOCK) {
+    if (!prefix || !router || !suffix || !budget || !retained || first_width < 1 || first_width > offered || offered > TOPK_MOE_ROWS_PER_BLOCK) {
         return cudaErrorInvalidValue;
     }
     if (qsa) {
@@ -592,7 +624,7 @@ static cudaError_t create_router_plan(cudaGraph_t prefix, cudaGraphNode_t router
             return cudaErrorInvalidValue;
         }
         int previous = 0;
-        for (int i = 0; i < offered; ++i) {
+        for (int i = first_width - 1; i < offered; ++i) {
             const int count = qsa->new_pool_rows[i];
             if (count < 1 || count < previous || count > (i + 1)/4 + 1) return cudaErrorInvalidValue;
             previous = count;
@@ -611,24 +643,11 @@ static cudaError_t create_router_plan(cudaGraph_t prefix, cudaGraphNode_t router
     if (status != cudaSuccess) return status;
     status = ggml_cuda_bind_router_prefix(copy, offered, budget, retained, result->table, qsa, values, selected_cost);
     if (status != cudaSuccess) return status;
-    for (int i = 0; i < offered; ++i) {
-        if (!suffix[i]) return cudaErrorInvalidValue;
-        status = cudaGraphInstantiate(&result->tails[i], suffix[i], flags);
-        if (status != cudaSuccess) return status;
-    }
+    result->offered = offered;
     status = cudaGraphInstantiate(&result->exec, result->graph, flags);
     if (status != cudaSuccess) return status;
-    // Keep ownership even on partial upload failure until the stream drains.
-    for (int i = 0; i < offered && status == cudaSuccess; ++i) {
-        status = cudaGraphUpload(result->tails[i], stream);
-    }
-    if (status == cudaSuccess) status = cudaGraphUpload(result->exec, stream);
-    if (status == cudaSuccess) {
-        status = cudaMemcpyAsync(result->table, result->tails.data(), bytes, cudaMemcpyHostToDevice, stream);
-    }
-    const cudaError_t done = cudaStreamSynchronize(stream);
+    status = install_router_tails(result.get(), suffix, first_width - 1, offered, true, stream);
     if (status != cudaSuccess) return status;
-    if (done != cudaSuccess) return done;
     *executable = result->exec;
     *plan = result.release();
     return cudaSuccess;
@@ -652,8 +671,15 @@ cudaError_t ggml_cuda_router_plan_create_values(cudaGraph_t prefix, cudaGraphNod
             int offered, const uint32_t * budget, uint32_t * retained, const ggml_cuda_router_qsa * qsa,
             cudaStream_t stream, ggml_cuda_router_plan ** plan, cudaGraphExec_t * executable,
             const float * values, uint32_t * selected_cost) {
+    return ggml_cuda_router_plan_create_bank(prefix, router, suffix, offered, 1, budget, retained, qsa, stream, plan, executable, values, selected_cost);
+}
+
+cudaError_t ggml_cuda_router_plan_create_bank(cudaGraph_t prefix, cudaGraphNode_t router, const cudaGraph_t * suffix,
+            int offered, int first_width, const uint32_t * budget, uint32_t * retained, const ggml_cuda_router_qsa * qsa,
+            cudaStream_t stream, ggml_cuda_router_plan ** plan, cudaGraphExec_t * executable,
+            const float * values, uint32_t * selected_cost) {
     if (!qsa || !values || !selected_cost) return cudaErrorInvalidValue;
-    return create_router_plan(prefix, router, suffix, offered, budget, retained, qsa, stream, plan, executable, values, selected_cost);
+    return create_router_plan(prefix, router, suffix, offered, budget, retained, qsa, stream, plan, executable, values, selected_cost, first_width);
 }
 
 void ggml_cuda_router_plan_destroy(ggml_cuda_router_plan * plan) {

@@ -584,6 +584,14 @@ last checked draft. They explore each width three times and revisit an
 under-sampled width every 32 cycles. A narrow or unsupported offer can use the
 native verifier. Graph construction on a first encounter costs time.
 
+For a hard cumulative budget on CUDA, each proposed row can add at most the
+router's top-k expert count. At a seven-row offer with top-k eight and budget
+38, the first four proposals are always affordable. Only widths five, six and
+seven need executable suffixes. The router still reads the actual expert IDs
+to select among those widths. If a later budget can select a missing width,
+the runtime adds the newly reachable suffixes before submitting that offer.
+The existing parent and suffix executables keep their original addresses.
+
 On the server, a hard budget covering every possible route in the current
 offer uses native verification directly. The bound is the number of proposals
 times the number of experts per token. When cycle diagnostics request actual

@@ -187,9 +187,12 @@ struct llama_context::router_bank_state {
     }
     bool submitted = false;
     bool attempted = false;
+    bool sparse_supported = false;
+    int first_width = 1;
     ggml_router_bank * bank = nullptr;
     ggml_router_create_fn create = nullptr;
     ggml_router_execute_fn execute = nullptr;
+    ggml_router_extend_fn extend = nullptr;
     ggml_router_finish_fn finish = nullptr;
     ggml_router_destroy_fn destroy = nullptr;
     std::vector<llm_graph_result_ptr> tails;
@@ -5388,7 +5391,12 @@ int llama_context::router_verify_prefix(const llama_batch_ext & batch, int budge
             return width;
         }
         auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
-        state.create = (ggml_router_create_fn) ggml_backend_reg_get_proc_address(reg, "ggml_router_create");
+        state.create = (ggml_router_create_fn) ggml_backend_reg_get_proc_address(reg, "ggml_router_create_sparse");
+        state.sparse_supported = state.create != nullptr;
+        state.extend = (ggml_router_extend_fn) ggml_backend_reg_get_proc_address(reg, "ggml_router_extend");
+        if (!state.create) {
+            state.create = (ggml_router_create_fn) ggml_backend_reg_get_proc_address(reg, "ggml_router_create");
+        }
         if (!state.create) return width;
         state.backend = backend;
         state.execute = (ggml_router_execute_fn) ggml_backend_reg_get_proc_address(reg, "ggml_router_execute");
@@ -5472,11 +5480,23 @@ void llama_context::prepare_router_suffix(const llm_graph_params & params) {
     ggml_backend_t backend;
     auto * wide = ggml_backend_sched_last_split(sched.get(), &backend);
     const int width = params.ubatch.n_tokens;
-    if (!state.attempted && wide && backend == state.backend && ggml_graph_get_tensor(wide, "result_output")) {
+    // Before the first unaffordable row each proposal can add at most top_k
+    // experts. The retained width includes the anchor. Equality is affordable.
+    const uint32_t top_k = model.hparams.n_expert_used(0);
+    int first_width = state.sparse_supported && !state.values
+        ? 1 + int(std::min<uint32_t>(uint32_t(width - 1), state.budget / top_k)) : 1;
+    const bool expand = state.bank && state.extend && first_width < state.first_width;
+    if (state.attempted && first_width < state.first_width && !expand) {
+        state.invalidate();
+        first_width = 1;
+    }
+    if ((!state.attempted || expand) && wide && backend == state.backend && ggml_graph_get_tensor(wide, "result_output")) {
         state.attempted = true;
-        const auto * mctx = static_cast<const llama_memory_hybrid_idx_context *>(params.mctx);
-        std::vector<ggml_cgraph *> graphs;
-        for (int rows = 1; rows < width; ++rows) {
+        const int end = expand ? state.first_width : width;
+        std::vector<ggml_cgraph *> graphs(width, nullptr);
+        graphs.back() = wide;
+        int rows = first_width;
+        for (; rows < end; ++rows) {
             auto arena = ggml_backend_sched_ptr(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(),
                     backend_ptrs.size(), graph_max_nodes(), false, cparams.op_offload));
             auto result = std::make_unique<llm_graph_result>(graph_max_nodes());
@@ -5492,16 +5512,19 @@ void llama_context::prepare_router_suffix(const llm_graph_params & params) {
             ggml_backend_t target;
             auto * split = ggml_backend_sched_last_split(arena.get(), &target);
             if (!split || target != backend || !ggml_graph_get_tensor(split, "result_output")) break;
-            graphs.push_back(split);
+            graphs[rows-1] = split;
             state.tails.push_back(std::move(result));
             state.arenas.push_back(std::move(arena));
         }
-        if (int(graphs.size()) == width - 1) {
-            graphs.push_back(wide);
+        if (expand) {
+            if (rows != end || !state.extend(state.bank, graphs.data(), first_width)) state.invalidate();
+        } else if (rows == end) {
+            const auto * mctx = static_cast<const llama_memory_hybrid_idx_context *>(params.mctx);
             state.bank = state.create(backend, state.prefix, graphs.data(), width, mctx->get_idx()->get_n_kv());
         }
-        LLAMA_LOG_DEBUG("%s: width %d, captured %zu suffixes, plan %s\n",
-                __func__, width, graphs.size(), state.bank ? "ready" : "unavailable");
+        state.first_width = first_width;
+        LLAMA_LOG_DEBUG("%s: width %d, first width %d, captured %d suffixes, plan %s\n",
+                __func__, width, first_width, rows-first_width+int(!expand && rows==end), state.bank ? "ready" : "unavailable");
         if (!state.bank) {
             state.tails.clear();
             state.arenas.clear();

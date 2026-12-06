@@ -241,6 +241,79 @@ int main() {
     destroy(qsa_plan);
     cuda_check(cudaFree(gpu));
     destroy(plan);
+    // A hard cap of ranks*(rows-1) covers disjoint routes. Only the wide
+    // suffix exists. A stricter or value-based policy must fail before launch.
+    auto sparse_create = reinterpret_cast<ggml_router_create_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_router_create_sparse"));
+    auto bank_extend = reinterpret_cast<ggml_router_extend_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_router_extend"));
+    auto bank_execute = reinterpret_cast<ggml_router_execute_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_router_execute"));
+    auto bank_finish = reinterpret_cast<ggml_router_finish_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_router_finish"));
+    auto bank_destroy = reinterpret_cast<ggml_router_destroy_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_router_destroy"));
+    check(sparse_create && bank_extend && bank_execute && bank_finish && bank_destroy, "sparse router procedures missing");
+    auto tail_ctx = ggml_init({1u << 20, nullptr, true});
+    auto wide = ggml_new_graph(tail_ctx);
+    auto input_tensor = [&](const char * name, ggml_type type, int dim0, int dim1) {
+        auto * t = ggml_new_tensor_2d(tail_ctx, type, dim0, dim1);
+        ggml_set_name(t, name);
+        ggml_set_input(t);
+        ggml_build_forward_expand(wide, ggml_reshape_1d(tail_ctx, t, dim0*dim1));
+        return t;
+    };
+    input_tensor("inp_pos", GGML_TYPE_I32, 4*rows, 1);
+    input_tensor("qsa_pool_cells", GGML_TYPE_I32, 4, 1);
+    input_tensor("qsa_pool_idxs", GGML_TYPE_I32, 4, 4);
+    input_tensor("qsa_pool_mask", GGML_TYPE_F16, 4, rows);
+    input_tensor("qsa_new_pool_pos", GGML_TYPE_I32, 2, 4);
+    input_tensor("qsa_new_pool_flat", GGML_TYPE_I32, 4, 2);
+    auto * reps = input_tensor("qsa_new_pool_rep", GGML_TYPE_I64, 2, 1);
+    input_tensor("attn_inp_k_idxs", GGML_TYPE_I64, rows, 1);
+    auto * witness = input_tensor("witness", GGML_TYPE_F32, 1, 1);
+    auto * output = ggml_scale(tail_ctx, witness, 2);
+    ggml_set_name(output, "result_output");
+    ggml_set_output(output);
+    ggml_build_forward_expand(wide, output);
+    auto * four = ggml_new_graph(tail_ctx);
+    ggml_build_forward_expand(four, ggml_reshape_1d(tail_ctx, reps, 2));
+    auto * four_output = ggml_scale(tail_ctx, witness, 3);
+    ggml_set_name(four_output, "result_output");
+    ggml_set_output(four_output);
+    ggml_build_forward_expand(four, four_output);
+    auto tail_storage = ggml_backend_alloc_ctx_tensors(tail_ctx, backend);
+    check(tail_storage, "sparse witness allocation failed");
+    ggml_backend_buffer_clear(tail_storage, 0);
+    const float three = 3;
+    ggml_backend_tensor_set(witness, &three, 0, sizeof(three));
+    std::array<ggml_cgraph *, rows> sparse{};
+    sparse.back() = wide;
+    auto * bank = sparse_create(backend, graph, sparse.data(), rows, 100);
+    check(bank, "wide-only plan rejected");
+    constexpr int full_budget = ranks*(rows-1);
+    check(bank_execute(bank, full_budget-1, nullptr) == GGML_STATUS_FAILED, "unsafe hard cap accepted");
+    check(bank_execute(bank, full_budget, expected.data()) == GGML_STATUS_FAILED, "unsafe scored policy accepted");
+    check(bank_execute(bank, full_budget, nullptr) == GGML_STATUS_SUCCESS, "affordable wide suffix rejected");
+    ggml_backend_synchronize(backend);
+    int extra = -1;
+    check(bank_finish(bank, &extra) == rows && extra == 2, "wrong sparse width or expert count");
+    float got = 0;
+    ggml_backend_tensor_get(output, &got, 0, sizeof(got));
+    check(got == 6, "wide suffix did not execute");
+    check(!bank_extend(bank, sparse.data(), 4), "missing suffix accepted");
+    sparse[3] = four;
+    check(bank_extend(bank, sparse.data(), 4), "could not add the four-row suffix");
+    data.fill(0);
+    for (int row = 0; row < rows; ++row) {
+        std::fill_n(data.data() + row*experts + row*ranks, ranks, 1.0f);
+    }
+    ggml_backend_tensor_set(logits, data.data(), 0, sizeof(data));
+    for (int keep : {4, 5}) {
+        check(bank_execute(bank, (keep-1)*ranks, nullptr) == GGML_STATUS_SUCCESS, "extended plan launch failed");
+        ggml_backend_synchronize(backend);
+        check(bank_finish(bank, &extra) == keep && extra == (keep-1)*ranks, "extended plan chose the wrong suffix");
+        ggml_backend_tensor_get(output, &got, 0, sizeof(got));
+        check(got == (keep == 4 ? 9 : 6), "wrong executable after extension");
+    }
+    bank_destroy(bank);
+    ggml_backend_buffer_free(tail_storage);
+    ggml_free(tail_ctx);
     cuda_check(cudaFree(device));
     cuda_check(cudaStreamDestroy(stream));
     ggml_backend_buffer_free(storage);

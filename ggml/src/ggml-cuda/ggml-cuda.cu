@@ -4897,7 +4897,8 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     GGML_UNUSED(reg);
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 12080
 #ifdef USE_CUDA_GRAPH
-    if (strcmp(name, "ggml_router_create") == 0) return (void *) ggml_cuda_router_create;
+    if (strcmp(name, "ggml_router_create") == 0 || strcmp(name, "ggml_router_create_sparse") == 0) return (void *) ggml_cuda_router_create;
+    if (strcmp(name, "ggml_router_extend") == 0) return (void *) ggml_cuda_router_extend;
     if (strcmp(name, "ggml_router_execute") == 0) return (void *) ggml_cuda_router_execute;
     if (strcmp(name, "ggml_router_finish") == 0) return (void *) ggml_cuda_router_finish;
     if (strcmp(name, "ggml_router_destroy") == 0) return (void *) ggml_cuda_router_destroy;
