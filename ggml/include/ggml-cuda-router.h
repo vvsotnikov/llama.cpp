@@ -58,4 +58,12 @@ typedef cudaError_t (*ggml_cuda_router_plan_create_qsa_fn)(
         cudaGraph_t prefix, cudaGraphNode_t router, const cudaGraph_t * suffix, int offered,
         const uint32_t * budget, uint32_t * retained, const struct ggml_cuda_router_qsa * qsa,
         cudaStream_t stream, ggml_cuda_router_plan ** plan, cudaGraphExec_t * executable);
+// UINT32_MAX enables scoring. Each row is valued in units of additional
+// experts. Ties choose the shortest prefix. Other budgets apply a hard cap.
+// selected_cost receives the actual union outside the anchor in either mode.
+typedef cudaError_t (*ggml_cuda_router_plan_create_values_fn)(
+        cudaGraph_t prefix, cudaGraphNode_t router, const cudaGraph_t * suffix, int offered,
+        const uint32_t * budget, uint32_t * retained, const struct ggml_cuda_router_qsa * qsa,
+        cudaStream_t stream, ggml_cuda_router_plan ** plan, cudaGraphExec_t * executable,
+        const float * values, uint32_t * selected_cost);
 typedef void (*ggml_cuda_router_plan_destroy_fn)(ggml_cuda_router_plan * plan);

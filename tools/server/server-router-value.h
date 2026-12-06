@@ -1,0 +1,116 @@
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <unordered_map>
+
+// One instance per loaded model and drafter. An observation is a completed
+// cycle at one physical width. The probability model is right-censored at
+// the first rejection or the end of the prefix that the target checked.
+class RouterValueTuner {
+public:
+    using Values = std::array<float, 8>;
+    struct Decision {
+        uint64_t key;
+        uint32_t width;
+        Values values{};
+        Values confidence{};
+    };
+
+    Decision choose(uint32_t position, uint32_t width, const Values & confidence, bool use_experts) {
+        const uint64_t key = (uint64_t(position / 256) << 4) | width;
+        Decision decision{key, width, {}, confidence};
+        auto & cell = cells[key];
+        uint32_t fewest = 0;
+        for (uint32_t row = 1; row < width; ++row) {
+            if (cell.rows[row].visits < cell.rows[fewest].visits) fewest = row;
+        }
+        // Give each physical width actual timing samples on this device.
+        if (cell.rows[fewest].visits < 3 || cell.cycles % 32 == 0) {
+            decision.values[fewest] = 1024;
+            return decision;
+        }
+        double covariance = 0, variance = 0;
+        for (uint32_t i = 0; i < width; ++i) {
+            covariance += cell.rows[i].cross;
+            variance += cell.rows[i].squares;
+        }
+        const double us_per_expert = use_experts && variance > 0 ? std::max(0.0, covariance / variance) : 0;
+        const double us_per_token = cell.cycle_us / cell.tokens;
+        double reach = 1, commits = 1;
+        uint32_t best = 0;
+        std::array<double, 8> values{};
+        for (uint32_t row = 0; row < width; ++row) {
+            if (row > 0) {
+                const auto & stage = cell.survival[row-1];
+                const auto & bin = stage.bins[confidence_bin(confidence[row-1])];
+                const double base = (stage.hits+1.0)/(stage.trials+2.0);
+                reach *= (bin.hits + 5.0*base)/(bin.trials+5.0);
+                commits += reach;
+            }
+            const auto & costs = cell.rows[row];
+            values[row] = commits*us_per_token - costs.mean_us + us_per_expert*costs.mean_extra;
+            if (values[row] > values[best]) best = row;
+        }
+        if (us_per_expert > 0) {
+            for (uint32_t i = 0; i < width; ++i) {
+                decision.values[i] = float((values[i] - values[best]) / us_per_expert);
+            }
+        } else {
+            // A fixed width uses the same first-router graph as the expert arm.
+            decision.values[best] = 1024;
+        }
+        return decision;
+    }
+
+    void observe(const Decision & decision, uint32_t rows, int extra, uint32_t tested,
+                 uint32_t matches, uint32_t committed, double target_us, double cycle_us) {
+        if (extra < 0 || !rows || rows > decision.width || !committed || target_us <= 0 || cycle_us <= 0) return;
+        auto & cell = cells.at(decision.key);
+        auto & cost = cell.rows[rows-1];
+        ++cost.visits;
+        if (cell.cycles > 0) {
+            // The first observation includes creation of the graph bank.
+            const double n = ++cost.samples;
+            const double dc = extra - cost.mean_extra;
+            cost.mean_extra += dc/n;
+            cost.mean_us += (target_us-cost.mean_us)/n;
+            cost.squares += dc*(extra-cost.mean_extra);
+            cost.cross += dc*(target_us-cost.mean_us);
+        }
+        for (uint32_t i = 0; i < tested && i + 1 < decision.width; ++i) {
+            auto & stage = cell.survival[i];
+            auto & bucket = stage.bins[confidence_bin(decision.confidence[i])];
+            ++stage.trials;
+            ++bucket.trials;
+            if (i >= matches) break;
+            ++stage.hits;
+            ++bucket.hits;
+        }
+        cell.cycle_us += cycle_us;
+        cell.tokens += committed;
+        ++cell.cycles;
+    }
+
+private:
+    struct Count { uint64_t hits = 0, trials = 0; };
+    struct Stage : Count { std::array<Count, 6> bins{}; };
+    struct Cost {
+        uint64_t visits = 0, samples = 0;
+        double mean_extra = 0, mean_us = 0, squares = 0, cross = 0;
+    };
+    struct Cell {
+        std::array<Cost, 8> rows{};
+        std::array<Stage, 7> survival{};
+        uint64_t cycles = 0, tokens = 0;
+        double cycle_us = 0;
+    };
+    static size_t confidence_bin(float p) {
+        constexpr std::array<float, 5> thresholds{.25f, .5f, .75f, .9f, .98f};
+        return std::upper_bound(thresholds.begin(), thresholds.end(), p)-thresholds.begin();
+    }
+    std::unordered_map<uint64_t, Cell> cells;
+};

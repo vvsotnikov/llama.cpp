@@ -457,11 +457,11 @@ static __device__ void trim_qsa_inputs(const ggml_cuda_router_qsa & qsa, int kee
 }
 
 // Each resident warp owns one offered row. The first warp selects the suffix.
-template<bool with_qsa>
+template<bool with_qsa, bool with_values = false>
 static __global__ void topk_moe_prefix_cuda(const float * logits, float * weights, int32_t * ids, float * bias,
                                             int n_rows, int n_expert_used, float clamp_val, float scale_val,
                                             topk_moe_config config, const uint32_t * budget, uint32_t * retained,
-                                            const cudaGraphExec_t * suffix, ggml_cuda_router_qsa qsa) {
+                                            const cudaGraphExec_t * suffix, ggml_cuda_router_qsa qsa, const float * values, uint32_t * selected_cost) {
     __shared__ uint32_t selected[TOPK_MOE_ROWS_PER_BLOCK * 32];
     topk_moe_row<256, false, true>(logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val,
                                   config, selected);
@@ -471,14 +471,31 @@ static __global__ void topk_moe_prefix_cuda(const float * logits, float * weight
     }
     const uint32_t anchor = selected[threadIdx.x];
     uint32_t added = 0;
-    int keep = n_rows;
     const unsigned limit = *budget;
+    const bool compare_values = with_values && limit == UINT32_MAX;
+    int keep = compare_values ? 1 : n_rows;
+    unsigned cost = 0;
+    float best = compare_values ? values[0] : 0.0f;
     for (int row = 1; row < n_rows; ++row) {
         added |= selected[row * 32 + threadIdx.x] & ~anchor;
-        if (static_cast<unsigned>(warp_reduce_sum(__popc(added))) > limit) {
-            keep = row;
-            break;
+        const unsigned extra = warp_reduce_sum(__popc(added));
+        if (compare_values) {
+            const float net = values[row] - extra;
+            if (net > best) {
+                keep = row + 1;
+                cost = extra;
+                best = net;
+            }
+        } else {
+            if (extra > limit) {
+                keep = row;
+                break;
+            }
+            cost = extra;
         }
+    }
+    if constexpr (with_values) {
+        if (threadIdx.x == 0) *selected_cost = cost;
     }
     if constexpr (with_qsa) {
         trim_qsa_inputs(qsa, keep, n_rows);
@@ -491,7 +508,8 @@ static __global__ void topk_moe_prefix_cuda(const float * logits, float * weight
 }
 
 static cudaError_t ggml_cuda_bind_router_prefix(cudaGraphNode_t node, int offered, const uint32_t * budget,
-                                         uint32_t * retained, const cudaGraphExec_t * suffix, const ggml_cuda_router_qsa * qsa) {
+                                         uint32_t * retained, const cudaGraphExec_t * suffix, const ggml_cuda_router_qsa * qsa,
+                                         const float * values, uint32_t * selected_cost) {
     cudaKernelNodeParams params{};
     cudaError_t status = cudaGraphKernelNodeGetParams(node, &params);
     if (status != cudaSuccess) {
@@ -518,13 +536,15 @@ static cudaError_t ggml_cuda_bind_router_prefix(cudaGraphNode_t node, int offere
         return cudaErrorInvalidValue;
     }
     ggml_cuda_router_qsa layout = qsa ? *qsa : ggml_cuda_router_qsa{};
-    void * args[13];
+    void * args[15];
     std::copy_n(params.kernelParams, 9, args);
     args[9] = &budget;
     args[10] = &retained;
     args[11] = &suffix;
     args[12] = &layout;
-    params.func = qsa ? reinterpret_cast<void *>(topk_moe_prefix_cuda<true>) :
+    args[13] = &values;
+    args[14] = &selected_cost;
+    params.func = values ? reinterpret_cast<void *>(topk_moe_prefix_cuda<true, true>) : qsa ? reinterpret_cast<void *>(topk_moe_prefix_cuda<true>) :
                         reinterpret_cast<void *>(topk_moe_prefix_cuda<false>);
     // Inactive warps could leave topk_moe_row before its logits/IDs alias fence
     // and meet the outer membership fence. Launch exactly the validated rows.
@@ -552,7 +572,8 @@ struct ggml_cuda_router_plan {
 static cudaError_t create_router_plan(cudaGraph_t prefix, cudaGraphNode_t router, const cudaGraph_t * suffix,
                                       int offered, const uint32_t * budget, uint32_t * retained,
                                       const ggml_cuda_router_qsa * qsa, cudaStream_t stream,
-                                      ggml_cuda_router_plan ** plan, cudaGraphExec_t * executable) {
+                                      ggml_cuda_router_plan ** plan, cudaGraphExec_t * executable,
+                                      const float * values = nullptr, uint32_t * selected_cost = nullptr) {
     if (!plan || !executable) return cudaErrorInvalidValue;
     *plan = nullptr;
     *executable = nullptr;
@@ -584,7 +605,7 @@ static cudaError_t create_router_plan(cudaGraph_t prefix, cudaGraphNode_t router
     const size_t bytes = offered * sizeof(cudaGraphExec_t);
     status = cudaMalloc(&result->table, bytes);
     if (status != cudaSuccess) return status;
-    status = ggml_cuda_bind_router_prefix(copy, offered, budget, retained, result->table, qsa);
+    status = ggml_cuda_bind_router_prefix(copy, offered, budget, retained, result->table, qsa, values, selected_cost);
     if (status != cudaSuccess) return status;
     for (int i = 0; i < offered; ++i) {
         if (!suffix[i]) return cudaErrorInvalidValue;
@@ -621,6 +642,14 @@ cudaError_t ggml_cuda_router_plan_create_qsa(cudaGraph_t prefix, cudaGraphNode_t
                                              ggml_cuda_router_plan ** plan, cudaGraphExec_t * executable) {
     if (!qsa) return cudaErrorInvalidValue;
     return create_router_plan(prefix, router, suffix, offered, budget, retained, qsa, stream, plan, executable);
+}
+
+cudaError_t ggml_cuda_router_plan_create_values(cudaGraph_t prefix, cudaGraphNode_t router, const cudaGraph_t * suffix,
+            int offered, const uint32_t * budget, uint32_t * retained, const ggml_cuda_router_qsa * qsa,
+            cudaStream_t stream, ggml_cuda_router_plan ** plan, cudaGraphExec_t * executable,
+            const float * values, uint32_t * selected_cost) {
+    if (!qsa || !values || !selected_cost) return cudaErrorInvalidValue;
+    return create_router_plan(prefix, router, suffix, offered, budget, retained, qsa, stream, plan, executable, values, selected_cost);
 }
 
 void ggml_cuda_router_plan_destroy(ggml_cuda_router_plan * plan) {

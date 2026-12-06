@@ -1108,6 +1108,17 @@ extern "C" {
     // the anchor. The next matching target batch resumes at its first FFN.
     LLAMA_API int32_t llama_router_verify_live(struct llama_context * ctx, const struct llama_batch_ext * batch,
                                                int32_t marginal_limit, int32_t row_limit);
+    // Synchronous reference for cumulative prefix cost. The anchor is free.
+    // Returns the number of draft inputs whose union stays within budget.
+    LLAMA_API int32_t llama_router_verify_cumulative(struct llama_context * ctx,
+            const struct llama_batch_ext * batch, int32_t budget);
+    // Decode an ordered single-sequence offer and return its physical output
+    // width. Unsupported devices and layouts use the ordinary full offer.
+    // prefix_values, when supplied, has one entry per offered row in units of
+    // extra experts. The device maximizes value minus the cumulative union.
+    // extra is -1 when the native fallback handled the offer.
+    LLAMA_API int32_t llama_router_decode(struct llama_context * ctx, const struct llama_batch_ext * batch,
+            uint32_t cumulative_budget, const float * prefix_values, int32_t * retained, int32_t * extra);
     // Independent historical preview. Keeps the crossing input row.
     LLAMA_API int32_t llama_router_verify_prefix(struct llama_context * ctx, const struct llama_batch_ext * batch, int32_t budget);
 

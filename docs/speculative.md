@@ -505,8 +505,8 @@ uploads the variants once. At inference it sets the device-visible budget
 before submitting the parent and consumes the retained count at completion.
 The graph owner must invalidate the plan if addresses, launch shapes, KV layout
 or draft-feature outputs change. Each in-flight request needs exclusive
-workspace and a result word. The `llama-server` settings in the following
-section exercise the earlier host-selected path.
+workspace and a result word. The single-slot server keeps the uploaded variants
+for each offered width and uses ordinary verification on unsupported layouts.
 
 For a single warm Qwen4 sequence, the optional
 `ggml_cuda_router_plan_create_qsa` procedure lets the suffixes share the
@@ -550,14 +550,26 @@ Set `LLAMA_SPEC_ROUTER_LIVE` on a server with `-np 1` and `--spec-type draft-mtp
 
 | Value | Behavior |
 |---|---|
+| `device=N` | Counts the cumulative union beyond the anchor on the GPU and tail-launches the longest affordable prefix. A fixed budget can be checked against `cumulative=N` using the same sampler and input. |
+| `device-auto` | Tunes native proposal lengths and cumulative budgets from committed tokens per elapsed cycle on this device. |
+| `device-value` | Measures target time by physical width and the cost per additional expert from within-width timing variation. The first router maximizes predicted committed-token value minus target cost for each prefix. |
+| `device-confidence` | Uses the same online learner, exploration and physical dispatch with the expert cost coefficient set to zero. |
 | `auto-width` | Learns among native draft lengths, marginal cutoffs, and route-independent retained widths. A native arm chooses its proposal length before drafting and bypasses the split. |
 | `auto-native` | Tunes only native proposal lengths before drafting. It uses the same reward and exploration policy as the joint learner. |
 | `auto` | Keeps the configured draft horizon. Learns among native full verification, marginal cutoffs and route-independent retained widths. |
+| `cumulative=N` | Synchronous reference. Counts distinct first-layer experts in the whole prefix in excess of the anchor. Accepts equality and stops before the first prefix exceeding N. N may exceed the per-token top-k. |
 | `marginal=N` | Retains the anchor, then stops before the first row introducing more than N previously unseen first-layer routed experts in this block. |
 | `rows=N` | Uses the same stage and retains up to N rows independent of routing. A full-block cap measures the cost of the boundary. |
 | `replay` | Takes successive row caps from the whitespace-separated positive integers in `LLAMA_SPEC_ROUTER_WIDTH_FILE`, cycling at EOF. Use a shuffled or rotated donor sequence to measure the value of the routing signal. |
 
-The learner starts fresh at model load. It keeps separate statistics for the occupied
+The value and confidence modes learn separately for each 256 occupied positions
+and offered width. They observe acceptance only through the first rejection or
+last checked draft. They explore each width three times and revisit an
+under-sampled width every 32 cycles. A narrow or unsupported offer can use the
+native verifier. Graph construction on a first encounter costs time.
+
+The arm-selection learner (`device-auto`, `auto-native`, `auto`, and `auto-width`)
+starts fresh at model load. It keeps separate statistics for the occupied
 position's power-of-two bucket and block width. Its reward is completed tokens per
 wall-clock second from draft preparation through verification, state commit and token processing. It begins with native verification,
 explores each arm three times, then continues exploring on one in sixteen choices.

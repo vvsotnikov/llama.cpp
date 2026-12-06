@@ -6,6 +6,7 @@
 #include "../tools/server/server-queue.h"
 #include "../tools/server/server-schema.h"
 #include "../tools/server/server-slot-sched.h"
+#include "../tools/server/server-router-value.h"
 
 #include <algorithm>
 #include <cmath>
@@ -1086,6 +1087,32 @@ static void test_pcm_f32_to_s16(testing & t) {
     t.assert_true ("empty",          pcm_f32_to_s16(nullptr, 0).empty());
 }
 
+static void test_router_value(testing & t) {
+    RouterValueTuner learner;
+    RouterValueTuner::Values confidence{0.95f};
+    // The second row takes 400 us plus 200 us per extra expert. Its proposal
+    // always matches when tested. One-row samples censor that observation.
+    for (int i = 0; i < 12; ++i) {
+        const auto choice = learner.choose(40, 2, confidence, true);
+        const uint32_t rows = 1 + i % 2;
+        const int extra = rows == 2 ? (i / 2 % 2) * 8 : 0;
+        const double target = rows == 1 ? 1000 : 1400 + 200 * extra;
+        learner.observe(choice, rows, extra, rows - 1, rows - 1, rows, target, target + 800);
+    }
+    const auto scored = learner.choose(46, 2, confidence, true);
+    const double premium = scored.values[1] - scored.values[0];
+    t.assert_true("free second row is worth checking", premium > 0);
+    t.assert_true("eight extra experts cost too much", premium < 8);
+    const auto blind = learner.choose(46, 2, confidence, false);
+    t.assert_true("control forces a route-independent width",
+            std::abs(blind.values[1] - blind.values[0]) > 8);
+    const auto cold = learner.choose(256, 2, confidence, true);
+    t.assert_true("new KV bucket explores independently", cold.values[0] > cold.values[1]);
+    learner.observe(cold, 1, -1, 0, 0, 1, 1000, 1500);
+    t.assert_true("native fallback supplies no routed observation",
+            learner.choose(257, 2, confidence, true).values == cold.values);
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -1099,6 +1126,7 @@ int main(int argc, char ** argv) {
     }
 
     t.test("server_tokens", test_server_tokens);
+    t.test("router_value", test_router_value);
     t.test("utf8",          test_utf8);
     t.test("sse",           test_sse);
     t.test("json_helpers",  test_json_helpers);

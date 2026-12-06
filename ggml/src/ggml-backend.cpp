@@ -1235,6 +1235,8 @@ struct ggml_backend_sched {
 
     struct ggml_context * ctx;
 
+    ggml_backend_sched_split_executor last_executor;
+    void * last_executor_data;
     ggml_backend_sched_eval_callback callback_eval;
     void * callback_eval_user_data;
 
@@ -2325,7 +2327,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         }
 
         if (!sched->callback_eval) {
-            enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
+            enum ggml_status ec = sched->last_executor && split_id == sched->n_splits - 1
+                ? sched->last_executor(split_backend, &split->graph, sched->last_executor_data)
+                : ggml_backend_graph_compute_async(split_backend, &split->graph);
             if (ec != GGML_STATUS_SUCCESS) {
                 return ec;
             }
@@ -2595,6 +2599,21 @@ void ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_ba
     GGML_ASSERT(sched);
     sched->callback_realloc = callback;
     sched->callback_realloc_user_data = user_data;
+}
+
+struct ggml_cgraph * ggml_backend_sched_last_split(ggml_backend_sched_t sched, ggml_backend_t * backend) {
+    if (!sched->n_splits) {
+        return nullptr;
+    }
+    auto & split = sched->splits[sched->n_splits - 1];
+    *backend = sched->backends[split.backend_id];
+    return &split.graph;
+}
+
+void ggml_backend_sched_set_last_split_executor(ggml_backend_sched_t sched,
+        ggml_backend_sched_split_executor executor, void * data) {
+    sched->last_executor = executor;
+    sched->last_executor_data = data;
 }
 
 int ggml_backend_sched_get_n_splits(ggml_backend_sched_t sched) {

@@ -32,10 +32,12 @@ int main() {
         ggml_backend_reg_get_proc_address(reg, "ggml_cuda_router_plan_destroy"));
     auto create_qsa = reinterpret_cast<ggml_cuda_router_plan_create_qsa_fn>(
         ggml_backend_reg_get_proc_address(reg, "ggml_cuda_router_plan_create_qsa"));
+    auto create_values = reinterpret_cast<ggml_cuda_router_plan_create_values_fn>(
+        ggml_backend_reg_get_proc_address(reg, "ggml_cuda_router_plan_create_values"));
     auto launch = reinterpret_cast<ggml_cuda_router_launch_fn>(
         ggml_backend_reg_get_proc_address(reg, "ggml_cuda_router_launch"));
     if (!capture || !create) return 77;
-    check(destroy && create_qsa && launch, "CUDA router graph procedures missing");
+    check(destroy && create_qsa && create_values && launch, "CUDA router graph procedures missing");
 
     auto backend = ggml_backend_dev_init(ggml_backend_reg_dev_get(reg, 0), nullptr);
     check(backend, "CUDA backend initialization failed");
@@ -143,6 +145,16 @@ int main() {
     check(create_qsa(prefix, router, tails.data(), rows, device, device + 1, &oversized, stream, &qsa_plan, &qsa_exec)
             == cudaErrorInvalidValue && !qsa_plan && !qsa_exec, "oversized warm pool list accepted");
     cuda_check(create_qsa(prefix, router, tails.data(), rows, device, device + 1, &qsa, stream, &qsa_plan, &qsa_exec));
+    struct scores {
+        float value[rows];
+        uint32_t cost;
+    };
+    scores * scored = nullptr;
+    cuda_check(cudaMalloc(reinterpret_cast<void **>(&scored), sizeof(scores)));
+    ggml_cuda_router_plan * value_plan;
+    cudaGraphExec_t value_exec;
+    cuda_check(create_values(prefix, router, tails.data(), rows, device, device + 1, &qsa, stream,
+                &value_plan, &value_exec, scored->value, &scored->cost));
     for (auto tail : tails) cuda_check(cudaGraphDestroy(tail));
     cuda_check(cudaGraphDestroy(prefix));
 
@@ -192,6 +204,29 @@ int main() {
         cuda_check(cudaStreamSynchronize(stream));
         check(std::memcmp(&wanted, &got, sizeof(got)) == 0, "incorrect selected QSA metadata");
     }
+    // Actual cumulative costs are 0, 0, 1, 1, 2. Check tied values, each
+    // physical width, and a hard cap through the same scored executable.
+    for (int force = -2; force < rows; ++force) {
+        scores data{{0, 0, 1, 1, 2}, 99};
+        if (force >= 0) data.value[force] += 10;
+        std::array<uint32_t, rows + 2> result{};
+        result[0] = force == -2 ? 1u : UINT32_MAX;
+        const int chosen = force == -2 ? 4 : force < 0 ? 1 : force + 1;
+        cuda_check(cudaMemcpyAsync(gpu, &input, sizeof(input), cudaMemcpyHostToDevice, stream));
+        cuda_check(cudaMemcpyAsync(scored, &data, sizeof(data), cudaMemcpyHostToDevice, stream));
+        cuda_check(cudaMemcpyAsync(device, result.data(), sizeof(result), cudaMemcpyHostToDevice, stream));
+        cuda_check(cudaGraphLaunch(value_exec, stream));
+        cuda_check(cudaMemcpyAsync(result.data(), device, sizeof(result), cudaMemcpyDeviceToHost, stream));
+        cuda_check(cudaMemcpyAsync(&data, scored, sizeof(data), cudaMemcpyDeviceToHost, stream));
+        cuda_check(cudaStreamSynchronize(stream));
+        constexpr uint32_t costs[] = {0, 0, 1, 1, 2};
+        check(result[1] == uint32_t(chosen) && data.cost == costs[chosen-1], "incorrect scored prefix");
+        for (int i = 1; i <= rows; ++i) {
+            check(result[i+1] == uint32_t(i == chosen ? chosen : 0), "scored plan ran a discarded suffix");
+        }
+    }
+    destroy(value_plan);
+    cuda_check(cudaFree(scored));
     destroy(qsa_plan);
     cuda_check(cudaFree(gpu));
     destroy(plan);

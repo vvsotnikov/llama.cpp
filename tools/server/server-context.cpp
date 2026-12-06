@@ -1,4 +1,5 @@
 #include "server-router-tuner.h"
+#include "server-router-value.h"
 #include "server-context.h"
 #include <atomic>
 #include <thread>
@@ -309,6 +310,11 @@ struct server_slot {
     llama_token router_terminal = LLAMA_TOKEN_NULL;
     std::optional<RouterCutTuner::Choice> router_choice;
     int64_t router_start = 0;
+    int router_device_budget = -1;
+    int router_extra = -1;
+    std::optional<RouterValueTuner::Decision> router_value;
+    std::array<llama_token, 7> router_proposals{};
+    int64_t router_target_us = 0;
     int32_t router_kv = 0;
     uint32_t router_proposed = 0;
     uint32_t router_offer_cap = 0;
@@ -1155,6 +1161,7 @@ private:
     bool router_record = false;
     uint32_t router_fixed = 0;
     RouterCutTuner router_tuner;
+    RouterValueTuner value_tuner;
     bool router_timing = false;
     int trace = 0;        // env: LLAMA_TRACE
     int slots_debug = 0;  // env: LLAMA_SERVER_SLOTS_DEBUG
@@ -1264,12 +1271,13 @@ private:
             router_timing = atoi(value) != 0;
         }
         router_tuner = RouterCutTuner{};
+        value_tuner = RouterValueTuner{};
         router_live.clear();
         router_record = std::getenv("LLAMA_SPEC_ROUTER_RECORD") != nullptr;
         if (const char * value = std::getenv("LLAMA_SPEC_ROUTER_LIVE")) {
             router_live = value;
-            if (router_live != "auto" && router_live != "auto-width" && router_live != "auto-native" && router_live != "replay" && router_live.compare(0, 5, "rows=") && router_live.compare(0, 9, "marginal="))
-                throw std::invalid_argument("router live expects auto, auto-width, auto-native, replay, rows=N or marginal=N");
+            if (router_live != "auto" && router_live != "auto-width" && router_live != "auto-native" && router_live != "replay" && router_live.compare(0, 5, "rows=") && router_live.compare(0, 9, "marginal=") && router_live.compare(0, 11, "cumulative=") && router_live.compare(0, 7, "device=") && router_live != "device-auto" && router_live != "device-value" && router_live != "device-confidence")
+                throw std::invalid_argument("router live expects auto, auto-width, auto-native, replay, rows=N, marginal=N, cumulative=N, device=N, device-auto, device-value or device-confidence");
             const auto eq = router_live.find('=');
             if (eq != std::string::npos) {
                 const auto digits = router_live.substr(eq + 1);
@@ -3912,6 +3920,9 @@ private:
                     slot.router_terminal = LLAMA_TOKEN_NULL;
                     slot.router_choice.reset();
                     slot.router_start = 0;
+                    slot.router_device_budget = -1;
+                    slot.router_value.reset();
+                    slot.router_extra = -1;
 
                     if (!slot.spec_draft.empty()) {
                         // we have a previous (partial) draft to reuse
@@ -3951,6 +3962,21 @@ private:
                                 n_draft_max = slot.router_choice->arm - first_native + 1;
                                 limit_draft_work = true;
                             }
+                        }
+                        if (router_live == "device-auto" && slots.size() == 1) {
+                            const int depth = std::min({n_draft_max, common_speculative_n_max(spec.get()), 7});
+                            if (depth > 0) {
+                                const int top_k = llama_model_n_expert_used(llama_get_model(ctx_tgt));
+                                // Native horizons compete with budgets spanning the union
+                                // outside the anchor. All rewards include actual draft work.
+                                slot.router_choice = router_tuner.choose(slot.prompt.tokens.pos_next(), 2*depth, 0);
+                                int arm = slot.router_choice->arm;
+                                n_draft_max = arm < depth ? arm+1 : depth;
+                                limit_draft_work = true;
+                                if (arm >= depth) slot.router_device_budget = top_k*(arm-depth+1) - top_k/2;
+                            }
+                        } else if (router_live.compare(0, 7, "device=") == 0 && slots.size() == 1) {
+                            slot.router_device_budget = router_fixed;
                         }
                         const bool spec_reject = slot.use_spec_rejection();
 
@@ -3997,7 +4023,26 @@ private:
             }
             const bool live = slot.router_start && !draft.empty() && !slot.spec_is_replay &&
                 common_speculative_get_synth_probs(spec.get()).empty();
-            if ((router_expert_budget > 0 && draft.size() > 1) || live) {
+            const bool value_mode = router_live == "device-value" || router_live == "device-confidence";
+            const bool device_mode = value_mode || router_live == "device-auto" || router_live.compare(0, 7, "device=") == 0;
+            if (live && device_mode) {
+                slot.router_proposed = draft.size() + 1;
+                slot.router_kv = slot.prompt.tokens.pos_next();
+                if (value_mode && draft.size() <= 7 && slot.spec_draft_q.size() == draft.size()) {
+                    RouterValueTuner::Values confidence{};
+                    for (size_t j = 0; j < draft.size(); ++j) {
+                        slot.router_proposals[j] = draft[j];
+                        const auto & distribution = slot.spec_draft_q[j];
+                        auto it = std::find_if(distribution.begin(), distribution.end(),
+                                [&](const llama_token_data & v) { return v.id == draft[j]; });
+                        if (it != distribution.end()) confidence[j] = it->p;
+                    }
+                    slot.router_value = value_tuner.choose(slot.router_kv, slot.router_proposed,
+                            confidence, router_live == "device-value");
+                    slot.router_device_budget = 0;
+                }
+            }
+            if ((router_expert_budget > 0 && draft.size() > 1) || (live && !device_mode)) {
                 common_batch probe(ctx_tgt);
                 llama_pos pos = slot.prompt.tokens.pos_next();
                 probe.add(slot.sampled, pos++, slot.id, false);
@@ -4011,6 +4056,7 @@ private:
                     slot.router_proposed = draft.size() + 1;
                     slot.router_kv = slot.prompt.tokens.pos_next();
                     uint32_t marginal = top_k, cap = slot.router_proposed;
+                    const bool cumulative = router_live.compare(0, 11, "cumulative=") == 0;
                     bool bypass = false;
                     if (router_live == "auto" || router_live == "auto-width" || router_live == "auto-native") {
                         if (!slot.router_choice) slot.router_choice = router_tuner.choose(slot.router_kv, cap, top_k);
@@ -4024,9 +4070,13 @@ private:
                         cap = router_fixed;
                     } else {
                         marginal = router_fixed;
-                        if (marginal > top_k) throw std::invalid_argument("marginal exceeds expert top-k");
+                        if (!cumulative && marginal > top_k) throw std::invalid_argument("marginal exceeds expert top-k");
                     }
-                    if (!bypass) keep = llama_router_verify_live(ctx_tgt, probe.get(), marginal, cap);
+                    if (cumulative) {
+                        keep = llama_router_verify_cumulative(ctx_tgt, probe.get(), router_fixed);
+                    } else if (!bypass) {
+                        keep = llama_router_verify_live(ctx_tgt, probe.get(), marginal, cap);
+                    }
                     if (keep < draft.size()) slot.router_terminal = draft[keep];
                 } else {
                     keep = llama_router_verify_prefix(ctx_tgt, probe.get(), router_expert_budget);
@@ -4790,12 +4840,24 @@ private:
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
+        server_slot * router_slot = nullptr;
+        int32_t retained = batch.view.size();
+        if (slots.size() == 1 && off == 0 && retained == batch.size() && spec) {
+            auto & slot = slots.front();
+            if (slot.router_start && slot.router_device_budget >= 0 && !slot.spec_is_replay &&
+                    !slot.spec_draft_q.empty() && slot.spec_draft.size()+1 == size_t(retained) &&
+                    common_speculative_get_synth_probs(spec.get()).empty()) router_slot = &slot;
+        }
         queue_tasks.yield_to_queue([&]() {
-            const int64_t start = router_timing ? ggml_time_us() : 0;
-            ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
-            if (ret == 0 && has_output) {
+            const int64_t start = router_timing || (router_slot && router_slot->router_value) ? ggml_time_us() : 0;
+            ret = router_slot
+                ? llama_router_decode(ctx_tgt, batch.view.get(), router_slot->router_device_budget,
+                        router_slot->router_value ? router_slot->router_value->values.data() : nullptr, &retained, &router_slot->router_extra)
+                : llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            if (ret == 0 && has_output && !router_slot) {
                 llama_synchronize(ctx_tgt);
             }
+            if (router_slot && router_slot->router_value) router_slot->router_target_us = ggml_time_us() - start;
             if (router_timing && has_output && ret == 0) {
                 SRV_INF("router_timing target_us=%" PRId64 " rows=%d\n", ggml_time_us() - start, batch.view.size());
             }
@@ -4850,6 +4912,16 @@ private:
 
             return false; // retry with the updated n_batch
         } else {
+            if (router_slot && retained < batch.view.size()) {
+                auto & slot = *router_slot;
+                slot.router_terminal = slot.spec_draft.at(retained - 1);
+                slot.prompt.tokens.keep_first(slot.prompt.n_tokens() - (batch.view.size() - retained));
+                slot.spec_draft.resize(retained - 1);
+                slot.spec_draft_q.resize(retained);
+                slot.spec_i_batch.resize(retained);
+                batch.truncate(retained);
+                batch.render(0, retained);
+            }
             // success, apply batch metrics
             metrics_post_decode(off, batch.view.size(), has_output);
         }
@@ -5146,6 +5218,13 @@ private:
             const auto finish_router_cycle = [&](size_t committed) {
                 if (!slot.router_start) return;
                 const auto us = ggml_time_us() - slot.router_start;
+                if (slot.router_value && slot.router_extra >= 0) {
+                    const auto tested = std::min({committed, size_t(slot.router_value->width-1), n_draft+terminal});
+                    size_t matches = 0;
+                    while (matches < tested && ids[matches] == slot.router_proposals[matches]) ++matches;
+                    value_tuner.observe(*slot.router_value, n_draft+1, slot.router_extra, tested,
+                            matches, committed, slot.router_target_us, us);
+                }
                 if (slot.router_choice) router_tuner.observe(*slot.router_choice, committed, us * 1e-6);
                 SLT_INF(slot, "router_live kv=%d arm=%d proposed=%u rows=%zu committed=%zu wall_us=%" PRId64 "\n",
                         slot.router_kv, slot.router_choice ? int(slot.router_choice->arm) : -1,

@@ -923,6 +923,7 @@ struct llm_graph_params {
 
     llm_graph_result * res;
 
+    bool router_capture = false;
     const llm_graph_result * router_source = nullptr;
     uint64_t router_epoch = 0;
 

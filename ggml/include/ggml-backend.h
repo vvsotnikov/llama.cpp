@@ -388,6 +388,13 @@ extern "C" {
     // The correct way to use this API is to discard the deallocated tensors and create new ones.
     GGML_API void                 ggml_backend_sched_reset(ggml_backend_sched_t sched);
 
+    // The final allocated split is valid until the scheduler is reset or reallocated.
+    // A replacement executor runs after the ordinary scheduler uploads its inputs.
+    typedef enum ggml_status (*ggml_backend_sched_split_executor)(ggml_backend_t, struct ggml_cgraph *, void *);
+    GGML_API struct ggml_cgraph * ggml_backend_sched_last_split(ggml_backend_sched_t sched, ggml_backend_t * backend);
+    GGML_API void ggml_backend_sched_set_last_split_executor(ggml_backend_sched_t sched,
+            ggml_backend_sched_split_executor executor, void * data);
+
     // Set a callback to be called for each resulting node during graph compute
     GGML_API void                 ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backend_sched_eval_callback callback, void * user_data);
 

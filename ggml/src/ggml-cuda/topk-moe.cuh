@@ -44,5 +44,9 @@ cudaError_t ggml_cuda_router_plan_create_qsa(cudaGraph_t prefix, cudaGraphNode_t
                                              int offered, const uint32_t * budget, uint32_t * retained,
                                              const ggml_cuda_router_qsa * qsa, cudaStream_t stream,
                                              ggml_cuda_router_plan ** plan, cudaGraphExec_t * executable);
+cudaError_t ggml_cuda_router_plan_create_values(cudaGraph_t prefix, cudaGraphNode_t router, const cudaGraph_t * suffix,
+            int offered, const uint32_t * budget, uint32_t * retained, const ggml_cuda_router_qsa * qsa,
+            cudaStream_t stream, ggml_cuda_router_plan ** plan, cudaGraphExec_t * executable,
+            const float * values, uint32_t * selected_cost);
 void ggml_cuda_router_plan_destroy(ggml_cuda_router_plan * plan);
 #endif

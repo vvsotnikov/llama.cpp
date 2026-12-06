@@ -1,3 +1,5 @@
+#include "ggml-router.h"
+#include "llama-memory-hybrid-idx.h"
 #include "llama-context.h"
 
 #include "ggml.h"
@@ -160,6 +162,47 @@ static const llm_fused_op_probe llm_fused_op_top_k_mask_probe = {
     /*.op               =*/ LLM_FUSED_OP_TOP_K_MASK,
     /*.name             =*/ "fused top-k mask",
     /*.n_tokens_per_seq =*/ 1,
+};
+
+struct llama_context::router_bank_state {
+    ggml_backend_t backend = nullptr;
+    ggml_cgraph * prefix = nullptr;
+    uint32_t budget = 0;
+    const float * values = nullptr;
+    // A native prefill or a smaller final offer must not deallocate these
+    // addresses. Each offered width owns its scheduler and its boundary.
+    ggml_backend_sched_ptr wide_sched;
+    ggml_backend_sched_ptr prefix_sched;
+    llm_graph_result_ptr wide_result;
+    llm_graph_result_ptr prefix_result;
+    llm_graph_result * active_result = nullptr;
+    uint64_t epoch = 0;
+    void swap_graphs(llama_context & ctx) {
+        wide_sched.swap(ctx.sched);
+        prefix_sched.swap(ctx.router_sched);
+        wide_result.swap(ctx.gf_res_prev[1]);
+        prefix_result.swap(ctx.router_graph);
+        std::swap(active_result, ctx.gf_res_prev_active);
+        std::swap(epoch, ctx.router_epoch);
+    }
+    bool submitted = false;
+    bool attempted = false;
+    ggml_router_bank * bank = nullptr;
+    ggml_router_create_fn create = nullptr;
+    ggml_router_execute_fn execute = nullptr;
+    ggml_router_finish_fn finish = nullptr;
+    ggml_router_destroy_fn destroy = nullptr;
+    std::vector<llm_graph_result_ptr> tails;
+    std::vector<ggml_backend_sched_ptr> arenas;
+
+    void invalidate() {
+        if (bank) destroy(bank);
+        bank = nullptr;
+        attempted = false;
+        tails.clear();
+        arenas.clear();
+    }
+    ~router_bank_state() { invalidate(); }
 };
 
 llama_context::llama_context(
@@ -779,6 +822,8 @@ void llama_context::sched_reserve() {
     synchronize();
     router_pending.clear();
     ++router_epoch;
+    GGML_ASSERT(!router_device);
+    for (auto & bank : router_banks) bank.reset();
     router_sched.reset();
     router_graph.reset();
 
@@ -1874,6 +1919,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         n_reused++;
     } else {
+        if (router_device) router_device->invalidate();
         gf_res_prev_active = nullptr;
         res->reset();
 
@@ -1911,7 +1957,14 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
+    if (router_device && router_device->prefix && gparams.router_source) {
+        prepare_router_suffix(gparams);
+    }
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    if (router_device && router_device->prefix) {
+        ggml_backend_sched_set_last_split_executor(sched.get(), nullptr, nullptr);
+        router_device->prefix = nullptr;
+    }
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
@@ -5266,7 +5319,7 @@ void llama_opt_epoch(
         callback_eval);
 }
 
-int llama_context::router_verify_prefix(const llama_batch_ext & batch, int budget, bool live, int row_limit) {
+int llama_context::router_verify_prefix(const llama_batch_ext & batch, int budget, bool live, int row_limit, bool cumulative, bool device) {
     router_pending.clear();
     const int width = (int) batch.tokens.size() - 1;
     if (width <= 0 || (!live && budget <= 0) || (live && (budget < 0 || row_limit < 1 ||
@@ -5297,7 +5350,7 @@ int llama_context::router_verify_prefix(const llama_batch_ext & batch, int budge
         return width;
     }
 
-    synchronize();
+    if (!device) synchronize();
     llama_memory_recurrent_context preview(rec, cell);
     if (!router_sched) {
         router_sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(),
@@ -5313,6 +5366,7 @@ int llama_context::router_verify_prefix(const llama_batch_ext & batch, int budge
     params.samplers.clear();
     params.cb = live ? graph_get_cb(router_sched.get()) : llm_graph_cb{};
     if (fresh || !router_graph->can_reuse(params)) {
+        if (router_device) router_device->invalidate();
         ++router_epoch;
         ggml_backend_sched_reset(router_sched.get());
         router_graph->reset();
@@ -5325,7 +5379,31 @@ int llama_context::router_verify_prefix(const llama_batch_ext & batch, int budge
         }
     }
     router_graph->set_inputs(&ub);
-    if (ggml_backend_sched_graph_compute(router_sched.get(), router_graph->get_gf()) != GGML_STATUS_SUCCESS) {
+    if (device) {
+        auto & state = *router_device;
+        ggml_backend_t backend;
+        auto * last = ggml_backend_sched_last_split(router_sched.get(), &backend);
+        if (!last || !ggml_graph_get_tensor(last, "router_probe_ids")) {
+            LLAMA_LOG_DEBUG("%s: final split has no router output\n", __func__);
+            return width;
+        }
+        auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        state.create = (ggml_router_create_fn) ggml_backend_reg_get_proc_address(reg, "ggml_router_create");
+        if (!state.create) return width;
+        state.backend = backend;
+        state.execute = (ggml_router_execute_fn) ggml_backend_reg_get_proc_address(reg, "ggml_router_execute");
+        state.finish = (ggml_router_finish_fn) ggml_backend_reg_get_proc_address(reg, "ggml_router_finish");
+        state.destroy = (ggml_router_destroy_fn) ggml_backend_reg_get_proc_address(reg, "ggml_router_destroy");
+        if (!state.execute || !state.finish || !state.destroy) return width;
+        ggml_backend_sched_set_last_split_executor(router_sched.get(), [](ggml_backend_t, ggml_cgraph * g, void * data) {
+            static_cast<router_bank_state *>(data)->prefix = g;
+            return GGML_STATUS_SUCCESS;
+        }, &state);
+    }
+    auto status = device ? ggml_backend_sched_graph_compute_async(router_sched.get(), router_graph->get_gf())
+                         : ggml_backend_sched_graph_compute(router_sched.get(), router_graph->get_gf());
+    if (device) ggml_backend_sched_set_last_split_executor(router_sched.get(), nullptr, nullptr);
+    if (status != GGML_STATUS_SUCCESS) {
         router_sched.reset();
         router_graph.reset();
         LLAMA_LOG_WARN("%s: router compute failed, verifying full block\n", __func__);
@@ -5333,25 +5411,32 @@ int llama_context::router_verify_prefix(const llama_batch_ext & batch, int budge
     }
     auto * ids = ggml_graph_get_tensor(router_graph->get_gf(), "router_probe_ids");
     GGML_ASSERT(ids && ggml_is_contiguous(ids) && ids->ne[1] == width + 1);
-    std::vector<int32_t> routes(ggml_nelements(ids));
-    ggml_backend_tensor_get(ids, routes.data(), 0, ggml_nbytes(ids));
+    std::vector<int32_t> routes(device ? 0 : ggml_nelements(ids));
+    if (!device) ggml_backend_tensor_get(ids, routes.data(), 0, ggml_nbytes(ids));
 
     if (cparams.trace_router) {
         trace_routes(ids, ub, -1);
     }
 
-    std::vector<bool> seen(model.hparams.n_expert, false);
+    std::vector<bool> seen(device ? 0 : model.hparams.n_expert, false);
     if (live) {
         const int offered = std::min(width + 1, row_limit);
         int keep = offered;
-        for (int row = 0; row < offered; ++row) {
+        int prefix_cost = 0;
+        for (int row = 0; !device && row < offered; ++row) {
             int extra = 0;
             for (int k = 0; k < ids->ne[0]; ++k) {
                 const auto id = routes[row * ids->ne[0] + k];
                 GGML_ASSERT(id >= 0 && size_t(id) < seen.size());
                 if (!seen[id]) { ++extra; seen[id] = true; }
             }
-            if (row && extra > budget) { keep = row; break; }
+            if (row > 0) {
+                prefix_cost += extra;
+                if ((cumulative ? prefix_cost : extra) > budget) {
+                    keep = row;
+                    break;
+                }
+            }
         }
         router_pending.assign(ub.token, ub.token + keep);
         router_positions.clear();
@@ -5382,8 +5467,160 @@ int llama_context::router_verify_prefix(const llama_batch_ext & batch, int budge
     return width;
 }
 
+void llama_context::prepare_router_suffix(const llm_graph_params & params) {
+    auto & state = *router_device;
+    ggml_backend_t backend;
+    auto * wide = ggml_backend_sched_last_split(sched.get(), &backend);
+    const int width = params.ubatch.n_tokens;
+    if (!state.attempted && wide && backend == state.backend && ggml_graph_get_tensor(wide, "result_output")) {
+        state.attempted = true;
+        const auto * mctx = static_cast<const llama_memory_hybrid_idx_context *>(params.mctx);
+        std::vector<ggml_cgraph *> graphs;
+        for (int rows = 1; rows < width; ++rows) {
+            auto arena = ggml_backend_sched_ptr(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(),
+                    backend_ptrs.size(), graph_max_nodes(), false, cparams.op_offload));
+            auto result = std::make_unique<llm_graph_result>(graph_max_nodes());
+            auto narrow = params;
+            narrow.res = result.get();
+            narrow.sched = arena.get();
+            narrow.cb = graph_get_cb(arena.get());
+            narrow.router_capture = true;
+            narrow.n_outputs = rows;
+            narrow.ubatch.n_tokens = narrow.ubatch.n_seq_tokens = rows;
+            auto * graph = model.build_graph(narrow);
+            if (!graph || !ggml_backend_sched_alloc_graph(arena.get(), graph)) break;
+            ggml_backend_t target;
+            auto * split = ggml_backend_sched_last_split(arena.get(), &target);
+            if (!split || target != backend || !ggml_graph_get_tensor(split, "result_output")) break;
+            graphs.push_back(split);
+            state.tails.push_back(std::move(result));
+            state.arenas.push_back(std::move(arena));
+        }
+        if (int(graphs.size()) == width - 1) {
+            graphs.push_back(wide);
+            state.bank = state.create(backend, state.prefix, graphs.data(), width, mctx->get_idx()->get_n_kv());
+        }
+        LLAMA_LOG_DEBUG("%s: width %d, captured %zu suffixes, plan %s\n",
+                __func__, width, graphs.size(), state.bank ? "ready" : "unavailable");
+        if (!state.bank) {
+            state.tails.clear();
+            state.arenas.clear();
+        }
+    }
+    if (state.bank && backend == state.backend) {
+        ggml_backend_sched_set_last_split_executor(sched.get(), [](ggml_backend_t, ggml_cgraph *, void * data) {
+            auto & st = *static_cast<router_bank_state *>(data);
+            st.submitted = true;
+            return st.execute(st.bank, st.budget, st.values);
+        }, &state);
+    } else {
+        // A shape outside the bank still consumes the original boundary once.
+        if (ggml_backend_graph_compute_async(state.backend, state.prefix) != GGML_STATUS_SUCCESS) {
+            throw std::runtime_error("could not enqueue the router boundary");
+        }
+    }
+}
+
+int llama_context::router_decode(const llama_batch_ext & batch, uint32_t budget, const float * values, int & retained, int & extra) {
+    const int offered = batch.tokens.size();
+    retained = offered;
+    extra = -1;
+    auto native = [&]() {
+        auto status = decode(batch);
+        if (!status) synchronize();
+        return status;
+    };
+    if (offered < 2 || offered > 8 || sched_need_reserve || cparams.n_seq_max != 1 || cparams.cb_eval ||
+            cparams.trace_router || !sampling.samplers.empty() || !memory || model.arch != LLM_ARCH_QWEN4EXP ||
+            model.hparams.indexer_kpool != 4 || !model.hparams.indexer_kpool_by_order ||
+            model.hparams.n_expert != 256 || model.hparams.n_expert_used(0) != 8) return native();
+    for (const auto & token : batch.tokens) {
+        if (!token.output || token.has_embd || token.has_state || token.span || token.attn_scope ||
+                token.seq_ids.size() != 1 || !token.seq_ids.count(0)) return native();
+    }
+    if (router_backend_supported < 0) {
+        router_backend_supported = 0;
+        if (model.devices.size() != 1 || model.n_gpu_layers() <= model.hparams.n_layer_all) {
+            return native();
+        }
+        auto * device = model.devices.front().dev;
+        for (const auto & layer : model.layers) {
+            for (auto * weight : { layer.ffn_down_exps, layer.ffn_gate_exps, layer.ffn_up_exps, layer.ffn_gate_up_exps }) {
+                if (weight && (!weight->buffer ||
+                        ggml_backend_buft_get_device(ggml_backend_buffer_get_type(weight->buffer)) != device ||
+                        ggml_backend_buffer_is_host(weight->buffer))) {
+                    return native();
+                }
+            }
+        }
+        for (auto * backend : backend_ptrs) {
+            if (ggml_backend_get_device(backend) != device) continue;
+            auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+            if (ggml_backend_reg_get_proc_address(reg, "ggml_router_create")) {
+                router_backend_supported = 1;
+                break;
+            }
+        }
+    }
+    if (!router_backend_supported) return native();
+    auto * idx = static_cast<llama_memory_hybrid_idx *>(memory.get())->get_mem_idx();
+    if (!idx || idx->get_cells(0).seq_pos_get(0).empty() || idx->get_cells(0).seq_pos_get(0).begin()->second != 0) {
+        return native();
+    }
+    auto & entry = router_banks[offered];
+    if (!entry) {
+        entry = std::make_unique<router_bank_state>();
+        entry->wide_result = std::make_unique<llm_graph_result>(graph_max_nodes());
+        entry->wide_sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(),
+                    backend_ptrs.size(), graph_max_nodes(), false, cparams.op_offload));
+        ggml_backend_sched_set_copy_callback(entry->wide_sched.get(), sched_copy_experts, this);
+    }
+    auto & state = *entry;
+    struct scope {
+        llama_context & ctx;
+        router_bank_state & state;
+        scope(llama_context & ctx, router_bank_state & state) : ctx(ctx), state(state) {
+            state.swap_graphs(ctx);
+            ctx.router_device = &state;
+        }
+        ~scope() {
+            state.prefix = nullptr;
+            ctx.router_device = nullptr;
+            state.swap_graphs(ctx);
+        }
+    } active(*this, state);
+    state.prefix = nullptr;
+    state.budget = budget;
+    state.values = values;
+    state.submitted = false;
+    router_verify_prefix(batch, 0, true, offered, true, true);
+    int status = decode(batch);
+    state.prefix = nullptr;
+    synchronize();
+    if (status || !state.submitted) return status;
+    retained = state.finish(state.bank, &extra);
+    if (retained < 1 || retained > offered) return -3;
+    if (retained < offered) {
+        auto * rec = static_cast<llama_memory_hybrid *>(memory.get())->get_mem_recr();
+        auto & cell = rec->cells.at(rec->cells.at(0).tail);
+        if (cell.rs_pend != unsigned(offered) || !memory->seq_rm(0, cell.pos - offered + retained + 1, -1)) return -3;
+        cell.rs_pend = retained == 1 ? 0 : retained;
+        cell.rs_max = retained - 1;
+    }
+    return 0;
+}
+
+int32_t llama_router_decode(llama_context * ctx, const llama_batch_ext * batch, uint32_t budget, const float * values, int32_t * retained, int32_t * extra) {
+    if (!ctx || !batch || !retained || !extra) return -1;
+    return ctx->router_decode(*batch, budget, values, *retained, *extra);
+}
+
 int32_t llama_router_verify_live(llama_context * ctx, const llama_batch_ext * batch, int32_t marginal, int32_t row_limit) {
     return ctx->router_verify_prefix(*batch, marginal, true, row_limit);
+}
+
+int32_t llama_router_verify_cumulative(llama_context * ctx, const llama_batch_ext * batch, int32_t budget) {
+    return ctx->router_verify_prefix(*batch, budget, true, INT32_MAX, true);
 }
 
 int32_t llama_router_verify_prefix(llama_context * ctx, const llama_batch_ext * batch, int32_t budget) {

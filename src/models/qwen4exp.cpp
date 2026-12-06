@@ -493,7 +493,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     // the CUDA lightning indexer takes 32 or 64 heads, QSA has a few, so it scores with plain ops
     llm_graph_input_kpool * inp_kpool = nullptr;
     if (mctx_idx && hparams.indexer_kpool > 0) {
-        inp_kpool = build_inp_kpool(mctx_hyb);
+        inp_kpool = build_inp_kpool(mctx_hyb, params.router_capture);
     }
 
     ggml_tensor * inp_pos     = probe ? nullptr : build_inp_pos();
@@ -864,7 +864,7 @@ public:
     uint32_t n_kv  = 0;
 };
 
-llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb) {
+llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb, bool router_capture) {
     const auto * mctx_idx = mctx_hyb->get_idx();
     GGML_ASSERT(mctx_idx != nullptr);
 
@@ -878,9 +878,13 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     inp->pool_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
     inp->pool_mask  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
     inp->tail_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool - 1, n_tokens);
+    ggml_set_name(inp->pool_cells, "qsa_pool_cells");
     ggml_set_input(inp->pool_cells);
+    ggml_set_name(inp->pool_idxs, "qsa_pool_idxs");
     ggml_set_input(inp->pool_idxs);
+    ggml_set_name(inp->pool_mask, "qsa_pool_mask");
     ggml_set_input(inp->pool_mask);
+    ggml_set_name(inp->tail_idxs, "qsa_tail_idxs");
     ggml_set_input(inp->tail_idxs);
 
     // set_input fills them all, so keep them allocated even when no op reads them
@@ -891,17 +895,26 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
 
     inp->n_kv  = mctx_idx->get_n_kv();
     inp->n_new = mctx_hyb->get_n_kpool_new();
+    if (router_capture) {
+        // A captured suffix shares the full offer's cache reservation. Its
+        // physical row count bounds how many fresh blocks can be completed.
+        inp->n_new = std::min(inp->n_new, uint32_t(n_tokens)/kpool + 1);
+    }
     // the top blocks plus the tail
     inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
 
     inp->new_pool_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, inp->n_new);
+    ggml_set_name(inp->new_pool_idxs, "qsa_new_pool_idxs");
     ggml_set_input(inp->new_pool_idxs);
     // one view for all layers: each view of a host input is a separate upload
     inp->new_pool_flat = ggml_reshape_1d(ctx0, inp->new_pool_idxs, kpool*inp->n_new);
+    ggml_set_name(inp->new_pool_flat, "qsa_new_pool_flat");
     // one scatter row per new pool, each a distinct rep row (see kpool_build_state)
     inp->new_pool_rep = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, inp->n_new);
+    ggml_set_name(inp->new_pool_rep, "qsa_new_pool_rep");
     ggml_set_input(inp->new_pool_rep);
     inp->new_pool_pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 4*inp->n_new);
+    ggml_set_name(inp->new_pool_pos, "qsa_new_pool_pos");
     ggml_set_input(inp->new_pool_pos);
 
     return (llm_graph_input_kpool *) res->add_input(std::move(inp));

@@ -3626,6 +3626,8 @@ static cudaError_t ggml_cuda_router_capture(ggml_backend_t backend, ggml_cgraph 
     }
     return status;
 }
+#include "router-bank.cuh"
+
 #endif
 
 static void ggml_backend_cuda_event_record(ggml_backend_t backend, ggml_backend_event_t event) {
@@ -4895,6 +4897,10 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     GGML_UNUSED(reg);
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 12080
 #ifdef USE_CUDA_GRAPH
+    if (strcmp(name, "ggml_router_create") == 0) return (void *) ggml_cuda_router_create;
+    if (strcmp(name, "ggml_router_execute") == 0) return (void *) ggml_cuda_router_execute;
+    if (strcmp(name, "ggml_router_finish") == 0) return (void *) ggml_cuda_router_finish;
+    if (strcmp(name, "ggml_router_destroy") == 0) return (void *) ggml_cuda_router_destroy;
     if (strcmp(name, "ggml_cuda_router_launch") == 0) {
         return (void *) ggml_cuda_router_launch;
     }
@@ -4902,6 +4908,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
         return (void *) ggml_cuda_router_capture;
     }
 #endif
+    if (strcmp(name, "ggml_cuda_router_plan_create_values") == 0) {
+        return (void *) ggml_cuda_router_plan_create_values;
+    }
     if (strcmp(name, "ggml_cuda_router_plan_create_qsa") == 0) {
         return (void *) ggml_cuda_router_plan_create_qsa;
     }

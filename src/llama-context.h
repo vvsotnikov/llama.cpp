@@ -161,7 +161,8 @@ struct llama_context {
             llama_memory_context_i * mctx,
                        ggml_status & ret);
 
-    int router_verify_prefix(const llama_batch_ext & batch, int budget, bool live = false, int row_limit = INT32_MAX);
+    int router_decode(const llama_batch_ext & batch, uint32_t budget, const float * values, int & retained, int & extra);
+    int router_verify_prefix(const llama_batch_ext & batch, int budget, bool live = false, int row_limit = INT32_MAX, bool cumulative = false, bool device = false);
     int encode(const llama_batch_ext & batch_inp);
     int decode(const llama_batch_ext & batch_inp);
 
@@ -466,6 +467,11 @@ private:
     llama_seq_id router_seq = -1;
     uint64_t router_epoch = 0;
     uint64_t router_edit_version = 0;
+    struct router_bank_state;
+    std::array<std::unique_ptr<router_bank_state>, 9> router_banks;
+    router_bank_state * router_device = nullptr; // active only during router_decode
+    int router_backend_supported = -1;
+    void prepare_router_suffix(const llm_graph_params & params);
     llm_graph_result_ptr router_graph;
     ggml_backend_sched_ptr router_sched;
     llm_graph_result_ptr gf_res_reserve;
