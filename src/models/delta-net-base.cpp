@@ -160,6 +160,17 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
 
     if (hist_rows == nullptr) {
         hist_rows = build_rs(inp, conv_states_all, conv_states_all->ne[0], n_seqs);
+        if (res->stage_router && conv_states_all->buffer) {
+            // Read the router's convolution history on the device that owns it.
+            const auto dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(conv_states_all->buffer));
+            for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); ++i) {
+                auto backend = ggml_backend_sched_get_backend(sched, i);
+                if (ggml_backend_get_device(backend) == dev && ggml_backend_supports_op(backend, hist_rows)) {
+                    ggml_backend_sched_set_tensor_backend(sched, hist_rows, backend);
+                    break;
+                }
+            }
+        }
     }
     GGML_ASSERT(hist_rows->ne[0] == conv_states_all->ne[0] && hist_rows->ne[1] == n_seqs);
 

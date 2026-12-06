@@ -491,7 +491,8 @@ The single-slot server can retain a variable-length prefix of the current specul
 It runs the target through its first MoE router once. It copies the selected expert IDs
 to the host, selects the retained prefix, and resumes the target immediately before the
 first expert computation. The continuation consumes the original routing weights and
-recurrent inputs. Its physical row count includes the anchor. When a cut discards a
+recurrent inputs. The boundary gathers convolution history on its storage device when
+that backend supports the gather. Its physical row count includes the anchor. When a cut discards a
 proposal's input row, the sampler can still check that proposal with its parent's logits
 and draft probability. The resulting token becomes the next anchor.
 
