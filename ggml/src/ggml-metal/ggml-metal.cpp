@@ -1,4 +1,6 @@
 #include "ggml-metal.h"
+#include "ggml-metal-router.h"
+#include "../ggml-router-bindings.hpp"
 
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
@@ -1017,7 +1019,53 @@ static void ggml_backend_metal_fusion_set_enabled(ggml_backend_fusion_t finfo, b
     ggml_metal_fusion_info_set_enabled((struct ggml_metal_fusion_info *) finfo, enabled);
 }
 
+static ggml_router_bank * ggml_backend_metal_router_create(ggml_backend_t backend, ggml_cgraph * prefix,
+        ggml_cgraph * const * suffix, int offered, int kv_extent) {
+    using namespace ggml_router;
+    if (offered < 2 || offered > 8 || kv_extent < 1) return nullptr;
+    auto * wide = suffix[offered-1];
+    const auto inputs = router_inputs(backend, wide);
+    const char * fields[] = {"inp_pos", "qsa_pool_cells", "qsa_pool_idxs", "qsa_pool_mask", "qsa_new_pool_pos",
+                             "qsa_new_pool_flat", "qsa_new_pool_rep", "attn_inp_k_idxs"};
+    ggml_metal_buffer_id bindings[8];
+    for (int i = 0; i < 8; ++i) {
+        auto * t = router_input(inputs, fields[i]);
+        if (!t || !ggml_backend_buffer_is_metal(t->buffer)) return nullptr;
+        bindings[i] = ggml_metal_buffer_get_id((ggml_metal_buffer_t)t->buffer->context, t);
+    }
+    auto * mask = router_input(inputs, fields[3]);
+    if (mask->type != GGML_TYPE_F16 || mask->ne[1] != offered ||
+            ggml_nelements(router_input(inputs, fields[0])) != 4*offered ||
+            router_input(inputs, fields[1])->ne[0] != mask->ne[0] ||
+            router_input(inputs, fields[2])->ne[0] != 4) return nullptr;
+    ggml_metal_router_params params{};
+    params.offered = offered;
+    params.pools = mask->ne[0];
+    params.missing = kv_extent;
+    for (int i = 0; i < offered; ++i) {
+        auto narrow = router_inputs(backend, suffix[i]);
+        auto * rows = router_input(narrow, fields[6]);
+        if (!rows || rows->ne[0] < 1 || rows->ne[0] > (i+1)/4+1) return nullptr;
+        params.new_rows[i] = rows->ne[0];
+    }
+    auto * bank = ggml_metal_router_begin((ggml_metal_t)backend->context, &params, bindings);
+    if (!bank) return nullptr;
+    bool ok = ggml_metal_router_record(bank, prefix, true);
+    for (int i = 0; ok && i < offered; ++i) {
+        ok = router_capture_suffix(backend, suffix[i], wide, inputs, [&] {
+            return ggml_metal_router_record(bank, suffix[i], false);
+        });
+    }
+    if (ok && ggml_metal_router_seal(bank)) return bank;
+    ggml_metal_router_destroy(bank);
+    return nullptr;
+}
+
 static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+    if (strcmp(name, "ggml_router_create") == 0) return (void *) ggml_backend_metal_router_create;
+    if (strcmp(name, "ggml_router_execute") == 0) return (void *) ggml_metal_router_execute;
+    if (strcmp(name, "ggml_router_finish") == 0) return (void *) ggml_metal_router_finish;
+    if (strcmp(name, "ggml_router_destroy") == 0) return (void *) ggml_metal_router_destroy;
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_metal_get_features;
     }

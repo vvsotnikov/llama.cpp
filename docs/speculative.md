@@ -508,6 +508,14 @@ or draft-feature outputs change. Each in-flight request needs exclusive
 workspace and a result word. The single-slot server keeps the uploaded variants
 for each offered width and uses ordinary verification on unsupported layouts.
 
+On Apple GPUs, the Metal backend records the ordinary GGML kernels for the
+same boundary and physical suffix widths into an indirect command buffer. The
+first router writes the selected range and sparse-attention inputs on the GPU.
+One submission executes the boundary and that range. The server reads the
+width when it consumes the logits. The first use of a geometry constructs the
+indirect commands. Include that cost when measuring short requests. Enable
+device verification through the server environment before loading the model.
+
 For a single warm Qwen4 sequence, the optional
 `ggml_cuda_router_plan_create_qsa` procedure lets the suffixes share the
 offered-width sparse-attention inputs. The caller supplies four-member pools,

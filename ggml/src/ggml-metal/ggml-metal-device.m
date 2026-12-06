@@ -1,3 +1,4 @@
+#import <objc/runtime.h>
 #import "ggml-metal-device.h"
 #import "ggml-metal-fusion.h"
 
@@ -724,6 +725,12 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline(ggml_meta
     return res;
 }
 
+static char metal_router_mask_key;
+uint32_t ggml_metal_router_buffer_mask(void * pipeline) {
+    return [objc_getAssociatedObject((id)pipeline, &metal_router_mask_key) unsignedIntValue];
+}
+void * ggml_metal_pipeline_obj(ggml_metal_pipeline_t pipeline) { return pipeline ? pipeline->obj : nil; }
+
 struct ggml_metal_pipeline_with_params ggml_metal_library_compile_pipeline(ggml_metal_library_t lib, const char * base, const char * name, ggml_metal_cv_t cv) {
     struct ggml_metal_pipeline_with_params res = {
         /*.pipeline =*/ nil,
@@ -788,7 +795,26 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_compile_pipeline(ggml_
         }
 
         id<MTLDevice> device = ggml_metal_device_get_obj(lib->dev);
-        id<MTLComputePipelineState> obj = [device newComputePipelineStateWithFunction:mtl_function error:&error];
+        id<MTLComputePipelineState> obj;
+        const char * mode = getenv("LLAMA_SPEC_ROUTER_LIVE");
+        const bool indirect = mode && (strncmp(mode, "device", 6) == 0 || strcmp(mode, "joint-value") == 0 || strcmp(mode, "joint-confidence") == 0);
+        if (indirect && [device supportsFamily:MTLGPUFamilyApple7]) {
+            MTLComputePipelineDescriptor * desc = [MTLComputePipelineDescriptor new];
+            desc.computeFunction = mtl_function;
+            desc.label = base_func;
+            desc.supportIndirectCommandBuffers = YES;
+            MTLComputePipelineReflection * reflection = nil;
+            obj = [device newComputePipelineStateWithDescriptor:desc options:MTLPipelineOptionArgumentInfo
+                                                     reflection:&reflection error:&error];
+            [desc release];
+            uint32_t mask = 0;
+            for (MTLArgument * arg in reflection.arguments) {
+                if (arg.type == MTLArgumentTypeBuffer && arg.active && arg.index < 31) mask |= 1u << arg.index;
+            }
+            if (obj) objc_setAssociatedObject(obj, &metal_router_mask_key, @(mask), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        } else {
+            obj = [device newComputePipelineStateWithFunction:mtl_function error:&error];
+        }
 
         [mtl_function release];
 

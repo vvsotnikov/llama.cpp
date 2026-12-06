@@ -430,21 +430,11 @@ kernel void kernel_top_k_f32_i32(
 
 // fused SOFT_MAX or sqrt(softplus) + top-k + GET_ROWS (+ optional norm/scale) for MoE routing.
 // One SIMDgroup handles one token row; n_expert is limited to 1024 by the host.
-kernel void kernel_topk_moe_f32(
-        constant   ggml_metal_kargs_topk_moe & args,
-        device const char * src0,
-        device       float * weights,
-        device      int32_t * ids,
-        device const float * probs_bias,
-        uint3   tgpig[[threadgroup_position_in_grid]],
-        ushort  tiisg[[thread_index_in_simdgroup]]) {
-    const int row = (int) tgpig.x;
-    if (row >= args.ne01) {
-        return;
-    }
-
-    const int n_expert   = FC_topk_moe_n_expert;
-    const int top_k      = FC_topk_moe_top_k;
+template<bool record>
+inline uint topk_moe_row(constant ggml_metal_kargs_topk_moe & args, device const char *src0,
+        device float *weights, device int32_t *ids, device const float *probs_bias, int row, ushort tiisg,
+        int n_expert, int top_k, int gating, bool with_norm, bool pbias) {
+    uint membership = 0;
     const int lane       = (int) tiisg;
     const int n_per_lane = (n_expert + 31) / 32;
 
@@ -464,12 +454,12 @@ kernel void kernel_topk_moe_f32(
         wt[i / 32] = isnan(v) ? -FLT_MAX : v;
     }
 
-    if (FC_topk_moe_gating == 1) {
+    if (gating == 1) {
         FOR_UNROLL (int i = 0; i < n_per_lane; ++i) {
             const float v = wt[i];
             wt[i] = sqrt(v > 20.0f ? v : log(1.0f + exp(v)));
         }
-    } else if (FC_topk_moe_gating == 2) {
+    } else if (gating == 2) {
         FOR_UNROLL (int i = 0; i < n_per_lane; ++i) {
             wt[i] = 1.0f / (1.0f + exp(-wt[i]));
         }
@@ -496,7 +486,7 @@ kernel void kernel_topk_moe_f32(
 
     // the ranking keys add the selection bias, the output weights stay unbiased
     float sel[32];
-    if (FC_topk_moe_pbias) {
+    if (pbias) {
         FOR_UNROLL (int i = 0; i < n_per_lane; ++i) {
             const int expert = lane + i * 32;
             sel[i] = expert < n_expert ? wt[i] + probs_bias[expert] : -INFINITY;
@@ -512,7 +502,7 @@ kernel void kernel_topk_moe_f32(
 
         FOR_UNROLL (int i = 0; i < n_per_lane; ++i) {
             const int   expert = lane + i * 32;
-            const float key    = FC_topk_moe_pbias ? sel[i] : wt[i];
+            const float key    = pbias ? sel[i] : wt[i];
             if (expert < n_expert && (key > best_key || (key == best_key && expert < best_expert))) {
                 best_val    = wt[i];
                 best_key    = key;
@@ -533,7 +523,7 @@ kernel void kernel_topk_moe_f32(
 
         if ((best_expert & 31) == lane) {
             wt[best_expert / 32] = -INFINITY;
-            if (FC_topk_moe_pbias) {
+            if (pbias) {
                 sel[best_expert / 32] = -INFINITY;
             }
         }
@@ -542,15 +532,16 @@ kernel void kernel_topk_moe_f32(
             output_weights[k / 32] = best_val;
         }
 
+        if (record && lane == (best_expert >> 5)) membership |= 1u << (best_expert & 31);
         if ((best_expert & 31) == lane) {
             ids_row[k] = best_expert;
-            if (FC_topk_moe_with_norm) {
+            if (with_norm) {
                 wt_sum += best_val;
             }
         }
     }
 
-    if (FC_topk_moe_with_norm) {
+    if (with_norm) {
         wt_sum = simd_sum(wt_sum);
         wt_sum = max(wt_sum, args.clamp) + args.bias;
         const float inv = 1.0f / wt_sum;
@@ -564,6 +555,21 @@ kernel void kernel_topk_moe_f32(
         if (idx < top_k) {
             weights_row[idx] = output_weights[i] * args.scale;
         }
+    }
+    return membership;
+}
+
+kernel void kernel_topk_moe_f32(
+        constant   ggml_metal_kargs_topk_moe & args,
+        device const char * src0,
+        device       float * weights,
+        device      int32_t * ids,
+        device const float * probs_bias,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tiisg[[thread_index_in_simdgroup]]) {
+    if (tgpig.x < uint(args.ne01)) {
+        topk_moe_row<false>(args, src0, weights, ids, probs_bias, tgpig.x, tiisg,
+                FC_topk_moe_n_expert, FC_topk_moe_top_k, FC_topk_moe_gating, FC_topk_moe_with_norm, FC_topk_moe_pbias);
     }
 }
 
@@ -591,4 +597,79 @@ kernel void kernel_moe_reduce_f32(
         sum += experts[base + e * args.ne00] * weights[token * n_expert_used + e];
     }
     dst[token * args.ne00 + col] = sum;
+}
+
+// A single threadgroup computes the normal first router for the offered rows.
+// One SIMD group then publishes the execution range of the winning suffix.
+struct metal_router_params {
+    uint budget, offered, pools, missing;
+    uint new_rows[8];
+    uint2 ranges[8];
+    float values[8];
+};
+
+inline uint router_visible_pools(device const ushort *mask, uint length) {
+    uint first = 0;
+    while (first < length) {
+        uint middle = first + (length-first)/2;
+        if (mask[middle] == 0) first = middle+1;
+        else length = middle;
+    }
+    return first;
+}
+
+kernel void kernel_qwen4_router_prefix(
+        constant ggml_metal_kargs_topk_moe &args, device const char *src, device float *weights,
+        device int *ids, device const float *bias, constant metal_router_params &p,
+        device uint4 &choice, device int *positions, device int *pool_cells, device int *pool_members,
+        device const ushort *pool_mask, device int *new_pos, device int *new_members,
+        device long *new_reps, device const long *offer_cells,
+        ushort row [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint words[8][8];
+    uint word = topk_moe_row<true>(args, src, weights, ids, bias, row, lane, 256, 8, 0, true, false);
+    if (lane < 8) words[row][lane] = word;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (row != 0) return;
+    uint anchor = lane < 8 ? words[0][lane] : 0, seen = anchor;
+    uint keep = 1, extra = 0;
+    float best = p.values[0];
+    for (uint r = 1; r < p.offered; ++r) {
+        if (lane < 8) seen |= words[r][lane];
+        uint cost = simd_sum(popcount(seen & ~anchor));
+        if (p.budget != 0xffffffffu && cost > p.budget) break;
+        float value = p.values[r] - float(cost);
+        if (p.budget != 0xffffffffu || value > best) {
+            keep = r+1; extra = cost; best = value;
+        }
+    }
+    if (!lane) choice = uint4(p.ranges[keep-1], keep, extra);
+    if (keep == p.offered) return;
+
+    // Project the four position planes and sparse-attention inputs in place.
+    // Read all source lanes before overwriting any of the wide arrays.
+    uint n = p.new_rows[keep-1], wide = p.new_rows[p.offered-1];
+    int pos = lane < 4*keep ? positions[(lane/keep)*p.offered + lane%keep] : 0;
+    int member = 0, pool_pos = 0; long rep = 0;
+    if (lane < 4*n) {
+        uint pool = lane/4;
+        rep = new_reps[pool];
+        bool omit = false;
+        for (uint r = keep; r < p.offered; ++r) omit |= rep == offer_cells[r];
+        member = omit ? 0 : new_members[lane];
+        pool_pos = omit ? 0 : new_pos[(lane%4)*wide+pool];
+        if (omit) rep = 0;
+    }
+    uint first = router_visible_pools(pool_mask+(keep-1)*p.pools,p.pools);
+    uint last = router_visible_pools(pool_mask+(p.offered-1)*p.pools,p.pools);
+    simdgroup_barrier(mem_flags::mem_device);
+    if (lane < 4*keep) positions[lane] = pos;
+    if (lane < 4*n) {
+        new_members[lane] = member;
+        new_pos[(lane%4)*n+lane/4] = pool_pos;
+        if (lane%4 == 0) new_reps[lane/4] = rep;
+    }
+    for (uint j = lane; j < (last-first)*4; j += 32) {
+        pool_members[first*4+j] = p.missing;
+        if (j%4 == 0) pool_cells[first+j/4] = int(offer_cells[0]);
+    }
 }
