@@ -485,6 +485,39 @@ Each n-gram implementation has its own parameter:
 - `--spec-ngram-map-k-min-hits` for `ngram-map-k`
 - `--spec-ngram-map-k4v-min-hits` for `ngram-map-k4v`
 
+## Experimental CUDA cumulative first-router verification
+
+The CUDA backend exposes a device-selected verification plan for a resident
+256-expert router with eight routes per row and up to eight offered rows.
+The fused first top-k kernel takes the union of each ordered prefix's experts
+and counts the IDs outside the anchor's set. It tail-launches the native CUDA
+suffix compiled for the longest prefix within budget. The selected suffix starts
+after the router and may include the first routed and shared experts, attention,
+recurrent state and the vocabulary head. The parent launch's completion
+includes the selected suffix.
+
+The entry points and ownership contract are in
+[`ggml-cuda-router.h`](../ggml/include/ggml-cuda-router.h). A caller builds the
+boundary and each suffix against stable input, output and cache storage, then
+uploads the variants once. At inference it sets the device-visible budget
+before submitting the parent and consumes the retained count at completion.
+The graph owner must invalidate the plan if addresses, launch shapes, KV layout
+or draft-feature outputs change. Each in-flight request needs exclusive
+workspace and a result word. The `llama-server` settings in the following
+section exercise the earlier host-selected path.
+
+With a CUDA device, CUDA toolkit 12.8 or later and CUDA graphs enabled, run:
+
+```sh
+cmake -S . -B build -DGGML_CUDA=ON -DLLAMA_BUILD_TESTS=ON
+cmake --build build --target ggml-cuda test-cuda-router-prefix
+ctest --test-dir build -R '^test-cuda-router-prefix$' --output-on-failure
+```
+
+The test captures the native GGML router and runs a single uploaded plan with
+several budgets. It checks reused experts across nonadjacent rows, the original
+router weights, and a distinct write witness for each possible suffix.
+
 ## Experimental Qwen4 live first-router cutoff
 
 The single-slot server can retain a variable-length prefix of the current speculative block.

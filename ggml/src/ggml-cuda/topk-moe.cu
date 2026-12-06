@@ -2,7 +2,12 @@
 #include "ggml.h"
 #include "topk-moe.cuh"
 
+#include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstring>
+#include <new>
+#include <memory>
 #include <initializer_list>
 
 // Kernel config struct - passed by value to CUDA kernel
@@ -153,8 +158,7 @@ static __device__ constexpr int calc_experts_per_thread(int n_experts, int warp_
     It is intended as fusion of softmax->top-k->get_rows pipeline for MoE models
 */
 template <int n_experts, bool has_bias>
-__launch_bounds__(TOPK_MOE_ROWS_PER_BLOCK * ggml_cuda_get_physical_warp_size(), 1)
-__global__ void topk_moe_cuda(const float *         logits,
+__device__ __forceinline__ void topk_moe_row(const float *         logits,
                               float *               weights,
                               int32_t *             ids,
                               float *               bias,
@@ -355,6 +359,161 @@ __global__ void topk_moe_cuda(const float *         logits,
         }
     }
 }
+
+
+template <int n_experts, bool has_bias>
+__launch_bounds__(TOPK_MOE_ROWS_PER_BLOCK * ggml_cuda_get_physical_warp_size(), 1)
+__global__ void topk_moe_cuda(const float *         logits,
+                              float *               weights,
+                              int32_t *             ids,
+                              float *               bias,
+                              const int             n_rows,
+                              const int             n_expert_used,
+                              const float           clamp_val,
+                              const float           scale_val,
+                              const topk_moe_config config) {
+    topk_moe_row<n_experts, has_bias>(logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
+}
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 12080
+// One warp per candidate row. Every warp reaches the fence, including the
+// unused warps when the offer is shorter than the block.
+static __global__ void topk_moe_prefix_cuda(const float * logits, float * weights, int32_t * ids, float * bias,
+                                            int n_rows, int n_expert_used, float clamp_val, float scale_val,
+                                            topk_moe_config config, const uint32_t * budget, uint32_t * retained,
+                                            const cudaGraphExec_t * suffix) {
+    topk_moe_row<256, false>(logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
+    __syncthreads();
+    if (threadIdx.y != 0) {
+        return;
+    }
+    unsigned seen = 0, anchor = 0;
+    int keep = n_rows;
+    const unsigned limit = *budget;
+    for (int row = 0; row < n_rows; ++row) {
+        for (int rank = 0; rank < n_expert_used; ++rank) {
+            const unsigned id = ids[row * 256 + rank];
+            if (threadIdx.x == id / 32) {
+                seen |= 1u << (id % 32);
+            }
+        }
+        if (row == 0) {
+            anchor = seen;
+        }
+        if (static_cast<unsigned>(warp_reduce_sum(__popc(seen & ~anchor))) > limit) {
+            keep = row;
+            break;
+        }
+    }
+    if (threadIdx.x == 0) {
+        // The tail starts after all boundary work and completes before the
+        // parent graph retires. Zero is reserved for a failed device launch.
+        *retained = cudaGraphLaunch(suffix[keep - 1], cudaStreamGraphTailLaunch) == cudaSuccess ? keep : 0;
+    }
+}
+
+static cudaError_t ggml_cuda_bind_router_prefix(cudaGraphNode_t node, int offered, const uint32_t * budget,
+                                         uint32_t * retained, const cudaGraphExec_t * suffix) {
+    cudaKernelNodeParams params{};
+    cudaError_t status = cudaGraphKernelNodeGetParams(node, &params);
+    if (status != cudaSuccess) {
+        return status;
+    }
+    // Captured graph functions may be returned as either host stubs or
+    // kernel handles. Check the actual specialization before inspecting its ABI.
+    const char * actual = nullptr;
+    const char * expected = nullptr;
+    status = cudaFuncGetName(&actual, params.func);
+    if (status != cudaSuccess) {
+        return status;
+    }
+    status = cudaFuncGetName(&expected, reinterpret_cast<const void *>(topk_moe_cuda<256, false>));
+    if (status != cudaSuccess) {
+        return status;
+    }
+    if (strcmp(actual, expected) != 0 || !params.kernelParams ||
+        offered < 1 || offered > TOPK_MOE_ROWS_PER_BLOCK || !budget || !retained || !suffix ||
+        params.gridDim.x != 1 || params.gridDim.y != 1 || params.gridDim.z != 1 ||
+        params.blockDim.x != 32 || params.blockDim.y != TOPK_MOE_ROWS_PER_BLOCK || params.blockDim.z != 1 ||
+        *static_cast<const int *>(params.kernelParams[4]) != offered ||
+        *static_cast<const int *>(params.kernelParams[5]) != 8) {
+        return cudaErrorInvalidValue;
+    }
+    void * args[12];
+    std::copy_n(params.kernelParams, 9, args);
+    args[9] = &budget;
+    args[10] = &retained;
+    args[11] = &suffix;
+    params.func = reinterpret_cast<void *>(topk_moe_prefix_cuda);
+    params.kernelParams = args;
+    return cudaGraphKernelNodeSetParams(node, &params);
+}
+
+struct ggml_cuda_router_plan {
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    std::array<cudaGraphExec_t, TOPK_MOE_ROWS_PER_BLOCK> tails{};
+    cudaGraphExec_t * table = nullptr;
+
+    ~ggml_cuda_router_plan() {
+        if (exec) cudaGraphExecDestroy(exec);
+        if (graph) cudaGraphDestroy(graph);
+        for (auto tail : tails) {
+            if (tail) cudaGraphExecDestroy(tail);
+        }
+        if (table) cudaFree(table);
+    }
+};
+
+cudaError_t ggml_cuda_router_plan_create(cudaGraph_t prefix, cudaGraphNode_t router, const cudaGraph_t * suffix,
+                                         int offered, const uint32_t * budget, uint32_t * retained, cudaStream_t stream,
+                                         ggml_cuda_router_plan ** plan, cudaGraphExec_t * executable) {
+    if (!plan || !executable) return cudaErrorInvalidValue;
+    *plan = nullptr;
+    *executable = nullptr;
+    if (!prefix || !router || !suffix || !budget || !retained || offered < 1 || offered > TOPK_MOE_ROWS_PER_BLOCK) {
+        return cudaErrorInvalidValue;
+    }
+    std::unique_ptr<ggml_cuda_router_plan> result(new (std::nothrow) ggml_cuda_router_plan);
+    if (!result) return cudaErrorMemoryAllocation;
+    const auto flags = cudaGraphInstantiateFlagDeviceLaunch;
+    cudaError_t status = cudaGraphClone(&result->graph, prefix);
+    if (status != cudaSuccess) return status;
+    cudaGraphNode_t copy = nullptr;
+    status = cudaGraphNodeFindInClone(&copy, router, result->graph);
+    if (status != cudaSuccess) return status;
+    const size_t bytes = offered * sizeof(cudaGraphExec_t);
+    status = cudaMalloc(&result->table, bytes);
+    if (status != cudaSuccess) return status;
+    status = ggml_cuda_bind_router_prefix(copy, offered, budget, retained, result->table);
+    if (status != cudaSuccess) return status;
+    for (int i = 0; i < offered; ++i) {
+        if (!suffix[i]) return cudaErrorInvalidValue;
+        status = cudaGraphInstantiate(&result->tails[i], suffix[i], flags);
+        if (status != cudaSuccess) return status;
+    }
+    status = cudaGraphInstantiate(&result->exec, result->graph, flags);
+    if (status != cudaSuccess) return status;
+    // Keep ownership even on partial upload failure until the stream drains.
+    for (int i = 0; i < offered && status == cudaSuccess; ++i) {
+        status = cudaGraphUpload(result->tails[i], stream);
+    }
+    if (status == cudaSuccess) status = cudaGraphUpload(result->exec, stream);
+    if (status == cudaSuccess) {
+        status = cudaMemcpyAsync(result->table, result->tails.data(), bytes, cudaMemcpyHostToDevice, stream);
+    }
+    const cudaError_t done = cudaStreamSynchronize(stream);
+    if (status != cudaSuccess) return status;
+    if (done != cudaSuccess) return done;
+    *executable = result->exec;
+    *plan = result.release();
+    return cudaSuccess;
+}
+
+void ggml_cuda_router_plan_destroy(ggml_cuda_router_plan * plan) {
+    delete plan;
+}
+#endif
 
 template<bool has_bias>
 static void launch_topk_moe_cuda(ggml_backend_cuda_context & ctx,

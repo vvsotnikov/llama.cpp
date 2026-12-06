@@ -5,6 +5,7 @@
 #include "ggml-cuda/allreduce.cuh"
 #include "ggml-cuda/common.cuh"
 #include "ggml-cuda/graph.cuh"
+#include "ggml-cuda/topk-moe.cuh"
 #include "ggml-cuda/acc.cuh"
 #include "ggml-cuda/add-id.cuh"
 #include "ggml-cuda/arange.cuh"
@@ -3592,6 +3593,34 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     return GGML_STATUS_SUCCESS;
 }
 
+#if defined(USE_CUDA_GRAPH) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 12080
+static cudaError_t ggml_cuda_router_capture(ggml_backend_t backend, ggml_cgraph * graph, cudaGraph_t * captured) {
+    if (!captured) return cudaErrorInvalidValue;
+    *captured = nullptr;
+    if (!backend || !ggml_backend_is_cuda(backend) || !graph || !graph->n_nodes) return cudaErrorInvalidValue;
+    auto * ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
+    ggml_cuda_set_device(ctx->device);
+    if (!ggml_cuda_graph_check_compability(graph)) return cudaErrorNotSupported;
+    // Record a single native graph, including ordinary backend fusions.
+    // The usual chunked capture path instantiates and launches each chunk.
+    cudaError_t status = cudaStreamBeginCapture(ctx->stream(), cudaStreamCaptureModeRelaxed);
+    if (status != cudaSuccess) return status;
+    {
+        std::lock_guard<std::mutex> lock(ggml_cuda_lock);
+        ggml_cuda_lock_counter.fetch_add(1, std::memory_order_relaxed);
+    }
+    ggml_cuda_graph_evaluate_and_capture(ctx, graph, false, false, nullptr);
+    status = cudaStreamEndCapture(ctx->stream(), captured);
+    {
+        std::lock_guard<std::mutex> lock(ggml_cuda_lock);
+        if (ggml_cuda_lock_counter.fetch_sub(1, std::memory_order_relaxed) == 1) {
+            ggml_cuda_lock_cv.notify_all();
+        }
+    }
+    return status;
+}
+#endif
+
 static void ggml_backend_cuda_event_record(ggml_backend_t backend, ggml_backend_event_t event) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
 
@@ -4857,6 +4886,19 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
 
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 12080
+#ifdef USE_CUDA_GRAPH
+    if (strcmp(name, "ggml_cuda_router_capture") == 0) {
+        return (void *) ggml_cuda_router_capture;
+    }
+#endif
+    if (strcmp(name, "ggml_cuda_router_plan_create") == 0) {
+        return (void *) ggml_cuda_router_plan_create;
+    }
+    if (strcmp(name, "ggml_cuda_router_plan_destroy") == 0) {
+        return (void *) ggml_cuda_router_plan_destroy;
+    }
+#endif
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_cuda_comm_init;
     }

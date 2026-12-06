@@ -1,3 +1,5 @@
+#pragma once
+
 #include "common.cuh"
 #include "ggml.h"
 
@@ -32,3 +34,11 @@ bool ggml_cuda_should_use_topk_moe(const ggml_tensor * gating_op,
                                    const ggml_tensor * weights,
                                    const ggml_tensor * logits,
                                    const ggml_tensor * ids);
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 12080
+#include "ggml-cuda-router.h"
+cudaError_t ggml_cuda_router_plan_create(cudaGraph_t prefix, cudaGraphNode_t router, const cudaGraph_t * suffix,
+                                         int offered, const uint32_t * budget, uint32_t * retained, cudaStream_t stream,
+                                         ggml_cuda_router_plan ** plan, cudaGraphExec_t * executable);
+void ggml_cuda_router_plan_destroy(ggml_cuda_router_plan * plan);
+#endif
