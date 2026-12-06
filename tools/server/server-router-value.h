@@ -20,26 +20,28 @@ public:
         Values values{};
         Values confidence{};
         bool explore = false;
+        bool compare_previous = false;
         uint32_t direct_width = 0;
 
         uint32_t certain_width(uint32_t top_k) const {
             // A later proposal cannot change an earlier stopping decision.
-            // At row j the cumulative union lies in [0, j*top_k].
+            // Its total union fits in j*top_k and one extension adds at most top_k.
             for (uint32_t j = 1; j < width; ++j) {
                 if (values[j] < 0) return j;
-                if (values[j] < j*top_k) return 0;
+                if (values[j] < (compare_previous ? top_k : j*top_k)) return 0;
             }
             return width;
         }
     };
 
     Decision choose(uint32_t position, uint32_t width, const Values & confidence, bool use_experts,
-                    uint32_t planned_width = 0) {
+                    uint32_t planned_width = 0, bool compare_previous = false) {
         // The drafter can stop on the sampled path. Use the pre-draft horizon
         // for the learner and exploration, then truncate its rule to the offer.
         if (!planned_width) planned_width = width;
         const uint64_t key = (uint64_t(position / 256) << 4) | planned_width;
         Decision decision{key, width, {}, confidence};
+        decision.compare_previous = compare_previous;
         auto & cell = cells[key];
         uint32_t fewest = 0;
         for (uint32_t row = 1; row < planned_width; ++row) {
@@ -70,12 +72,11 @@ public:
             }
             const auto & costs = cell.rows[row];
             values[row] = commits*us_per_token - costs.mean_us + us_per_expert*costs.mean_extra;
-
         }
         for (uint32_t i = 1; i < width; ++i) {
-            // Expected value of verifying this prefix relative to the anchor.
-            // Its evidence includes only proposal tokens through row i.
-            const double premium = values[i] - values[0];
+            // Subtract the best prefix we can already retain. The GPU supplies
+            // the corresponding difference of the two cumulative expert unions.
+            const double premium = values[i] - values[compare_previous ? i-1 : 0];
             decision.values[i] = us_per_expert > 0 ? float(premium/us_per_expert)
                                                    : (premium > 0 ? 1024.f : -1.f);
         }

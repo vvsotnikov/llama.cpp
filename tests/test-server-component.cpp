@@ -1117,6 +1117,11 @@ static void test_router_value(testing & t) {
     t.assert_equal("first unaffordable prefix fixes the width", 2u, edge.certain_width(8));
     edge.values = {0, -1, 1000};
     t.assert_equal("a future confident token cannot reopen the prefix", 1u, edge.certain_width(8));
+    edge.compare_previous = true;
+    edge.values = {0, 8, 8};
+    t.assert_equal("each extension fits one top-k even after an expensive prefix", 3u, edge.certain_width(8));
+    edge.values[2] = 7;
+    t.assert_equal("observed union decides the second extension", 0u, edge.certain_width(8));
     auto clipped = learner.choose(46, 1, confidence, true, 2);
     t.assert_equal("early end of offer uses the pre-draft learner", scored.key, clipped.key);
     t.assert_true("early end preserves exploration decision", clipped.explore == scored.explore);

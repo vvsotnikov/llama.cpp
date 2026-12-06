@@ -1164,6 +1164,7 @@ private:
     std::string router_live;
     bool router_record = false;
     bool router_joint = false;
+    bool router_compare_previous = false;
     uint32_t router_fixed = 0;
     RouterCutTuner router_tuner;
     RouterValueTuner value_tuner;
@@ -1281,12 +1282,14 @@ private:
         horizon_tuner = RouterHorizonTuner{};
         router_live.clear();
         router_joint = false;
+        router_compare_previous = false;
         router_record = std::getenv("LLAMA_SPEC_ROUTER_RECORD") != nullptr;
         if (const char * value = std::getenv("LLAMA_SPEC_ROUTER_LIVE")) {
             router_live = value;
             router_joint = RouterHorizonTuner::enabled(router_live);
-            if (router_live != "auto" && router_live != "auto-width" && router_live != "auto-native" && router_live != "replay" && router_live.compare(0, 5, "rows=") && router_live.compare(0, 9, "marginal=") && router_live.compare(0, 11, "cumulative=") && router_live.compare(0, 7, "device=") && router_live != "device-auto" && router_live != "device-value" && router_live != "device-confidence" && router_live != "device-fast" && router_live != "device-fast-confidence" && !router_joint)
-                throw std::invalid_argument("router live expects auto, auto-width, auto-native, replay, rows=N, marginal=N, cumulative=N, device=N, device-auto, device-value, device-confidence, device-fast, device-fast-confidence, joint-value, joint-confidence or joint-native");
+            router_compare_previous = router_live == "device-extend" || router_live == "device-extend-confidence";
+            if (router_live != "auto" && router_live != "auto-width" && router_live != "auto-native" && router_live != "replay" && router_live.compare(0, 5, "rows=") && router_live.compare(0, 9, "marginal=") && router_live.compare(0, 11, "cumulative=") && router_live.compare(0, 7, "device=") && router_live != "device-auto" && router_live != "device-value" && router_live != "device-confidence" && router_live != "device-fast" && router_live != "device-fast-confidence" && !router_joint && !router_compare_previous)
+                throw std::invalid_argument("router live expects auto, auto-width, auto-native, replay, rows=N, marginal=N, cumulative=N, device=N, device-auto, device-value, device-confidence, device-fast, device-fast-confidence, device-extend, device-extend-confidence, joint-value, joint-confidence or joint-native");
             const auto eq = router_live.find('=');
             if (eq != std::string::npos) {
                 const auto digits = router_live.substr(eq + 1);
@@ -4043,7 +4046,7 @@ private:
             const bool live = slot.router_start && !draft.empty() && !slot.spec_is_replay &&
                 common_speculative_get_synth_probs(spec.get()).empty();
             const bool joint = slot.router_horizon.has_value();
-            const bool direct_mode = router_live == "device-fast" || router_live == "device-fast-confidence" ||
+            const bool direct_mode = router_compare_previous || router_live == "device-fast" || router_live == "device-fast-confidence" ||
                     (joint && slot.router_horizon->routed);
             const bool value_mode = direct_mode || router_live == "device-value" || router_live == "device-confidence";
             const bool device_mode = joint || value_mode || router_live == "device-auto" || router_live.compare(0, 7, "device=") == 0;
@@ -4062,14 +4065,14 @@ private:
                         if (it != distribution.end()) confidence[j] = it->p;
                     }
                     slot.router_value = value_tuner.choose(slot.router_kv, slot.router_proposed,
-                            confidence, router_live == "device-value" || router_live == "device-fast" || router_live == "joint-value",
-                            planned);
+                            confidence, router_live == "device-value" || router_live == "device-fast" || router_live == "joint-value" || router_live == "device-extend",
+                            planned, router_compare_previous);
                     auto & decision = *slot.router_value;
                     if (direct_mode && !decision.explore) {
                         decision.direct_width = decision.certain_width(llama_model_n_expert_used(llama_get_model(ctx_tgt)));
                     }
                     if (decision.direct_width == 0) {
-                        slot.router_device_budget = GGML_ROUTER_PREFIX_LIMITS;
+                        slot.router_device_budget = router_compare_previous ? GGML_ROUTER_PREFIX_EXTENSION : GGML_ROUTER_PREFIX_LIMITS;
                     } else if (decision.direct_width < slot.router_proposed) {
                         const size_t proposals = decision.direct_width - 1;
                         slot.router_terminal = draft[proposals];

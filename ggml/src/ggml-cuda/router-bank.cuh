@@ -106,8 +106,8 @@ static ggml_router_bank * ggml_cuda_router_create(ggml_backend_t backend, ggml_c
 }
 
 static ggml_status ggml_cuda_router_execute(ggml_router_bank * bank, uint32_t budget, const float * values) {
-    bank->host->budget = values ? (budget == GGML_ROUTER_PREFIX_LIMITS ? budget : UINT32_MAX)
-                                : std::min(budget, GGML_ROUTER_PREFIX_LIMITS - 1);
+    bank->host->budget = values ? (budget >= GGML_ROUTER_PREFIX_EXTENSION ? budget : UINT32_MAX)
+                                : std::min(budget, GGML_ROUTER_PREFIX_EXTENSION - 1);
     bank->host->retained = 0;
     if (values) std::copy_n(values, bank->offered, bank->host->values);
     return ggml_cuda_router_launch(bank->backend, bank->executable) == cudaSuccess ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;

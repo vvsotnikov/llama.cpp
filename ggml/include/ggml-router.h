@@ -3,6 +3,8 @@
 
 // With a values array, each bound limits the cumulative union outside the anchor.
 #define GGML_ROUTER_PREFIX_LIMITS (UINT32_MAX - 1u)
+// Bound the increase in that same cumulative union between consecutive prefixes.
+#define GGML_ROUTER_PREFIX_EXTENSION (UINT32_MAX - 2u)
 
 // Optional single-device Qwen4 verification procedures. The last graph is the
 // ordinary wide suffix. The other allocated graphs specialize its row count.

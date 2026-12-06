@@ -1117,7 +1117,8 @@ extern "C" {
     // width. Unsupported devices and layouts use the ordinary full offer.
     // prefix_values, when supplied, has one entry per offered row in units of
     // extra experts. GGML_ROUTER_PREFIX_LIMITS checks each cumulative bound
-    // in order and stops at the first excess. With another budget the device
+    // in order. GGML_ROUTER_PREFIX_EXTENSION bounds successive differences of
+    // cumulative unions. Both stop at the first excess. With another budget the device
     // maximizes value minus the union, for fixed-action counterfactual tests.
     // extra is -1 when the native fallback handled the offer.
     LLAMA_API int32_t llama_router_decode(struct llama_context * ctx, const struct llama_batch_ext * batch,

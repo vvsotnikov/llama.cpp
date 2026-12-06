@@ -563,6 +563,8 @@ Set `LLAMA_SPEC_ROUTER_LIVE` on a server with `-np 1` and `--spec-type draft-mtp
 | `device-auto` | Tunes native proposal lengths and cumulative budgets from committed tokens per elapsed cycle on this device. |
 | `device-value` | Measures target time by physical width and the cost per additional expert from within-width timing variation. At each candidate row the first router compares the cumulative extra experts with the fitted value of this prefix over the anchor. It stops at the first excess. A later proposal can never reopen a closed prefix. |
 | `device-fast` | Uses the same value score. If a width wins for every feasible expert union, submits that physical width directly using native verification. Exploration and ambiguous decisions still use the first router. |
+| `device-extend` | Compares the expected value of each cumulative prefix to the preceding affordable prefix. It stops when the predicted cost of extending outweighs the expected gain. Applies the same native bypass as `device-fast`. |
+| `device-extend-confidence` | Uses the same extension rule with the coefficient for expert cost fixed at zero. |
 | `device-fast-confidence` | Runs the same direct-dispatch control using draft confidence alone. |
 | `joint-value` | Learns the real proposal depth before drafting. For each depth, native execution competes with the value policy using time from drafting through commit. The controller conditions its estimates on the last observable first-proposal match. |
 | `joint-confidence` | Uses the same depth and native-arm search with confidence-only width decisions. |

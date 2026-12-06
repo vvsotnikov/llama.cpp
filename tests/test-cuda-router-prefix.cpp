@@ -207,7 +207,7 @@ int main() {
     }
     // Actual cumulative costs are 0, 0, 1, 1, 2. Check tied values, each
     // physical width, and a hard cap through the same scored executable.
-    for (int force = -3; force < rows; ++force) {
+    for (int force = -4; force < rows; ++force) {
         scores data{{0, 0, 1, 1, 2}, 99};
         if (force >= 0) data.value[force] += 10;
         std::array<uint32_t, rows + 2> result{};
@@ -217,8 +217,12 @@ int main() {
             data.value[2] = 0;
             data.value[3] = data.value[4] = 1024;
         }
-        result[0] = force == -3 ? GGML_ROUTER_PREFIX_LIMITS : force == -2 ? 1u : UINT32_MAX;
-        const int chosen = force == -3 ? 2 : force == -2 ? 4 : force < 0 ? 1 : force + 1;
+        if (force == -4) {
+            // Prefix 3 repeats the previous union. Prefix 4 adds one expert.
+            data.value[3] = data.value[4] = 0;
+        }
+        result[0] = force == -4 ? GGML_ROUTER_PREFIX_EXTENSION : force == -3 ? GGML_ROUTER_PREFIX_LIMITS : force == -2 ? 1u : UINT32_MAX;
+        const int chosen = force == -4 ? 4 : force == -3 ? 2 : force == -2 ? 4 : force < 0 ? 1 : force + 1;
         cuda_check(cudaMemcpyAsync(gpu, &input, sizeof(input), cudaMemcpyHostToDevice, stream));
         cuda_check(cudaMemcpyAsync(scored, &data, sizeof(data), cudaMemcpyHostToDevice, stream));
         cuda_check(cudaMemcpyAsync(device, result.data(), sizeof(result), cudaMemcpyHostToDevice, stream));

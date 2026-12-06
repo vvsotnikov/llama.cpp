@@ -228,8 +228,8 @@ bool ggml_metal_router_seal(struct ggml_router_bank *bank) {
 enum ggml_status ggml_metal_router_execute(struct ggml_router_bank *bank, uint32_t budget, const float *values) {
     @autoreleasepool {
         struct ggml_metal_router_params *p = bank->parameters.contents;
-        p->budget = values ? (budget == GGML_ROUTER_PREFIX_LIMITS ? budget : UINT32_MAX)
-                           : MIN(budget, GGML_ROUTER_PREFIX_LIMITS - 1);
+        p->budget = values ? (budget >= GGML_ROUTER_PREFIX_EXTENSION ? budget : UINT32_MAX)
+                           : MIN(budget, GGML_ROUTER_PREFIX_EXTENSION - 1);
         if (values) memcpy(p->values,values,p->offered*sizeof(*values));
         memset(bank->choice.contents,0,16);
         id<MTLCommandQueue> queue = ggml_metal_device_get_queue(bank->ctx->dev);
