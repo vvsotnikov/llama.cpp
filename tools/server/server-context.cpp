@@ -313,6 +313,8 @@ struct server_slot {
     int router_device_budget = -1;
     int router_extra = -1;
     std::optional<RouterValueTuner::Decision> router_value;
+    std::optional<RouterHorizonTuner::Choice> router_horizon;
+    bool router_previous_match = false;
     std::array<llama_token, 7> router_proposals{};
     int64_t router_target_us = 0;
     int32_t router_kv = 0;
@@ -456,6 +458,8 @@ struct server_slot {
 
         spec_is_replay = false;
         router_terminal = LLAMA_TOKEN_NULL;
+        router_horizon.reset();
+        router_previous_match = false;
         router_choice.reset();
         router_start = 0;
 
@@ -1159,9 +1163,11 @@ private:
     int router_expert_budget = 0;
     std::string router_live;
     bool router_record = false;
+    bool router_joint = false;
     uint32_t router_fixed = 0;
     RouterCutTuner router_tuner;
     RouterValueTuner value_tuner;
+    RouterHorizonTuner horizon_tuner;
     bool router_timing = false;
     int trace = 0;        // env: LLAMA_TRACE
     int slots_debug = 0;  // env: LLAMA_SERVER_SLOTS_DEBUG
@@ -1272,12 +1278,15 @@ private:
         }
         router_tuner = RouterCutTuner{};
         value_tuner = RouterValueTuner{};
+        horizon_tuner = RouterHorizonTuner{};
         router_live.clear();
+        router_joint = false;
         router_record = std::getenv("LLAMA_SPEC_ROUTER_RECORD") != nullptr;
         if (const char * value = std::getenv("LLAMA_SPEC_ROUTER_LIVE")) {
             router_live = value;
-            if (router_live != "auto" && router_live != "auto-width" && router_live != "auto-native" && router_live != "replay" && router_live.compare(0, 5, "rows=") && router_live.compare(0, 9, "marginal=") && router_live.compare(0, 11, "cumulative=") && router_live.compare(0, 7, "device=") && router_live != "device-auto" && router_live != "device-value" && router_live != "device-confidence" && router_live != "device-fast" && router_live != "device-fast-confidence")
-                throw std::invalid_argument("router live expects auto, auto-width, auto-native, replay, rows=N, marginal=N, cumulative=N, device=N, device-auto, device-value, device-confidence, device-fast or device-fast-confidence");
+            router_joint = RouterHorizonTuner::enabled(router_live);
+            if (router_live != "auto" && router_live != "auto-width" && router_live != "auto-native" && router_live != "replay" && router_live.compare(0, 5, "rows=") && router_live.compare(0, 9, "marginal=") && router_live.compare(0, 11, "cumulative=") && router_live.compare(0, 7, "device=") && router_live != "device-auto" && router_live != "device-value" && router_live != "device-confidence" && router_live != "device-fast" && router_live != "device-fast-confidence" && !router_joint)
+                throw std::invalid_argument("router live expects auto, auto-width, auto-native, replay, rows=N, marginal=N, cumulative=N, device=N, device-auto, device-value, device-confidence, device-fast, device-fast-confidence, joint-value, joint-confidence or joint-native");
             const auto eq = router_live.find('=');
             if (eq != std::string::npos) {
                 const auto digits = router_live.substr(eq + 1);
@@ -3922,6 +3931,7 @@ private:
                     slot.router_start = 0;
                     slot.router_device_budget = -1;
                     slot.router_value.reset();
+                    slot.router_horizon.reset();
                     slot.router_extra = -1;
 
                     if (!slot.spec_draft.empty()) {
@@ -3947,6 +3957,15 @@ private:
                         slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
 
                         bool limit_draft_work = false;
+                        if (router_joint && slots.size() == 1) {
+                            const int limit = std::min({n_draft_max, common_speculative_n_max(spec.get()), 7});
+                            if (limit > 0) {
+                                slot.router_horizon = horizon_tuner.choose(slot.prompt.tokens.pos_next(), limit,
+                                        slot.router_previous_match, router_live != "joint-native");
+                                n_draft_max = slot.router_horizon->depth;
+                                limit_draft_work = true;
+                            }
+                        }
                         if ((router_live == "auto-width" || router_live == "auto-native") && slots.size() == 1) {
                             const uint32_t top_k = llama_model_n_expert_used(llama_get_model(ctx_tgt));
                             slot.router_offer_cap = std::min(n_draft_max, common_speculative_n_max(spec.get())) + 1;
@@ -4023,9 +4042,11 @@ private:
             }
             const bool live = slot.router_start && !draft.empty() && !slot.spec_is_replay &&
                 common_speculative_get_synth_probs(spec.get()).empty();
-            const bool direct_mode = router_live == "device-fast" || router_live == "device-fast-confidence";
+            const bool joint = slot.router_horizon.has_value();
+            const bool direct_mode = router_live == "device-fast" || router_live == "device-fast-confidence" ||
+                    (joint && slot.router_horizon->routed);
             const bool value_mode = direct_mode || router_live == "device-value" || router_live == "device-confidence";
-            const bool device_mode = value_mode || router_live == "device-auto" || router_live.compare(0, 7, "device=") == 0;
+            const bool device_mode = joint || value_mode || router_live == "device-auto" || router_live.compare(0, 7, "device=") == 0;
             if (live && device_mode) {
                 slot.router_proposed = draft.size() + 1;
                 slot.router_kv = slot.prompt.tokens.pos_next();
@@ -4039,7 +4060,7 @@ private:
                         if (it != distribution.end()) confidence[j] = it->p;
                     }
                     slot.router_value = value_tuner.choose(slot.router_kv, slot.router_proposed,
-                            confidence, router_live == "device-value" || router_live == "device-fast");
+                            confidence, router_live == "device-value" || router_live == "device-fast" || router_live == "joint-value");
                     auto & decision = *slot.router_value;
                     if (direct_mode && !decision.explore) {
                         decision.direct_width = decision.certain_width(llama_model_n_expert_used(llama_get_model(ctx_tgt)));
@@ -5239,11 +5260,19 @@ private:
                     value_tuner.observe(*slot.router_value, n_draft+1, slot.router_extra, tested,
                             matches, committed, slot.router_target_us, us);
                 }
+                if (slot.router_horizon) {
+                    horizon_tuner.observe(*slot.router_horizon, slot.router_previous_match, committed, us);
+                    // A single emitted token censors the first match when the
+                    // physical prefix contains only the anchor.
+                    if (n_draft > 0) slot.router_previous_match = committed > 1;
+                }
                 if (slot.router_choice) router_tuner.observe(*slot.router_choice, committed, us * 1e-6);
-                SLT_INF(slot, "router_live kv=%d arm=%d proposed=%u rows=%zu committed=%zu wall_us=%" PRId64 " extra=%d direct=%u\n",
+                SLT_INF(slot, "router_live kv=%d arm=%d proposed=%u rows=%zu committed=%zu wall_us=%" PRId64 " extra=%d direct=%u depth=%u routed_arm=%d\n",
                         slot.router_kv, slot.router_choice ? int(slot.router_choice->arm) : -1,
                         slot.router_proposed, n_draft + 1, committed, us, slot.router_extra,
-                        slot.router_value ? slot.router_value->direct_width : 0);
+                        slot.router_value ? slot.router_value->direct_width : 0,
+                        slot.router_horizon ? slot.router_horizon->depth : 0,
+                        slot.router_horizon ? int(slot.router_horizon->routed) : -1);
                 slot.router_start = 0;
             };
             for (size_t i = 0; i < ids.size(); ++i) {

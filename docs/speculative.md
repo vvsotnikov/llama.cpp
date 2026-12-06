@@ -555,6 +555,9 @@ Set `LLAMA_SPEC_ROUTER_LIVE` on a server with `-np 1` and `--spec-type draft-mtp
 | `device-value` | Measures target time by physical width and the cost per additional expert from within-width timing variation. The first router maximizes predicted committed-token value minus target cost for each prefix. |
 | `device-fast` | Uses the same value score. If a width wins for every feasible expert union, submits that physical width directly using native verification. Exploration and ambiguous decisions still use the first router. |
 | `device-fast-confidence` | Runs the same direct-dispatch control using draft confidence alone. |
+| `joint-value` | Learns the real proposal depth before drafting. For each depth, native execution competes with the value policy using time from drafting through commit. The controller conditions its estimates on the last observable first-proposal match. |
+| `joint-confidence` | Uses the same depth and native-arm search with confidence-only width decisions. |
+| `joint-native` | Searches real native draft depths using the same acceptance history. |
 | `device-confidence` | Uses the same online learner, exploration and physical dispatch with the expert cost coefficient set to zero. |
 | `auto-width` | Learns among native draft lengths, marginal cutoffs, and route-independent retained widths. A native arm chooses its proposal length before drafting and bypasses the split. |
 | `auto-native` | Tunes only native proposal lengths before drafting. It uses the same reward and exploration policy as the joint learner. |

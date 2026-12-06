@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <string>
 #include <unordered_map>
 
 // One instance per loaded model and drafter. An observation is a completed
@@ -127,5 +128,72 @@ private:
         constexpr std::array<float, 5> thresholds{.25f, .5f, .75f, .9f, .98f};
         return std::upper_bound(thresholds.begin(), thresholds.end(), p)-thresholds.begin();
     }
+    std::unordered_map<uint64_t, Cell> cells;
+};
+
+// Choose how much real draft work to do before target verification. A device
+// action competes with the ordinary verifier at *each* legal draft depth.
+class RouterHorizonTuner {
+public:
+    static bool enabled(const std::string & mode) {
+        return mode == "joint-native" || mode == "joint-value" || mode == "joint-confidence";
+    }
+
+    struct Choice {
+        uint64_t key;
+        uint32_t arm, depth;
+        bool routed;
+    };
+
+    Choice choose(uint32_t position, uint32_t limit, bool previous_match, bool allow_router) {
+        uint32_t bucket = 0;
+        for (auto v = position / 512; v; v >>= 1) ++bucket;
+        const uint64_t key = (uint64_t(bucket) << 8) | (limit << 1) | allow_router;
+        auto & cell = cells[key];
+        const uint32_t count = limit * (allow_router ? 2 : 1);
+        uint32_t best = 0, least = 0;
+        double best_rate = 0;
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto & arm = cell.arms[i];
+            if (arm.visits < cell.arms[least].visits) least = i;
+            if (!arm.visits) continue;
+            const auto & local = arm.history[previous_match];
+            // Pool rare observations across both histories. Minutes or tokens
+            // from a different device, quantization or drafter never enter.
+            const double n = std::min<double>(arm.visits, 8);
+            const double rate = (local.tokens + n * arm.all.tokens / arm.visits) /
+                                (local.us + n * arm.all.us / arm.visits);
+            if (rate > best_rate) {
+                best = i;
+                best_rate = rate;
+            }
+        }
+        if (cell.arms[least].visits < 3 || cell.cycles % 32 == 0) best = least;
+        return {key, best, best % limit + 1, best >= limit};
+    }
+
+    void observe(const Choice & choice, bool previous_match, uint32_t committed, double us) {
+        if (!committed || us <= 0) return;
+        auto & cell = cells.at(choice.key);
+        auto & arm = cell.arms[choice.arm];
+        ++cell.cycles;
+        ++arm.visits;
+        arm.all.add(committed, us);
+        arm.history[previous_match].add(committed, us);
+    }
+
+private:
+    struct Total {
+        double tokens = 0, us = 0;
+        void add(uint32_t n, double t) { tokens += n; us += t; }
+    };
+    struct Arm {
+        unsigned visits = 0;
+        Total all, history[2];
+    };
+    struct Cell {
+        uint64_t cycles = 0;
+        std::array<Arm, 14> arms{};
+    };
     std::unordered_map<uint64_t, Cell> cells;
 };

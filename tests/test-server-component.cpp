@@ -1115,6 +1115,23 @@ static void test_router_value(testing & t) {
     t.assert_equal("full width dominates every possible union", 3u, edge.certain_width(8));
     edge.values = {3, 12, 12};
     t.assert_equal("interior width wins with tied later score", 2u, edge.certain_width(8));
+    for (const auto * mode : {"joint-native", "joint-value", "joint-confidence"}) {
+        t.assert_true("joint mode selects the draft horizon", RouterHorizonTuner::enabled(mode));
+    }
+    t.assert_true("fixed budget bypasses horizon learning", !RouterHorizonTuner::enabled("device=0"));
+    RouterHorizonTuner horizon;
+    // At depth two the routed arm commits three tokens in 20 us. All
+    // other arms take the same time and yield one token.
+    for (int i = 0; i < 12; ++i) {
+        const auto choice = horizon.choose(40, 2, true, true);
+        horizon.observe(choice, true, choice.routed && choice.depth == 2 ? 3 : 1, 20);
+    }
+    const auto preferred = horizon.choose(45, 2, true, true);
+    t.assert_true("real depth and verification policy are jointly selected",
+            preferred.depth == 2 && preferred.routed);
+    t.assert_true("native control has separate estimates",
+            !horizon.choose(45, 2, true, false).routed);
+    t.assert_equal("new KV bucket calibrates separately", 1u, horizon.choose(512, 2, true, true).depth);
     const auto cold = learner.choose(256, 2, confidence, true);
     t.assert_true("new KV bucket explores independently", cold.values[0] > cold.values[1]);
     learner.observe(cold, 1, -1, 0, 0, 1, 1000, 1500);
