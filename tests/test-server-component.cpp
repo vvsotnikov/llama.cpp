@@ -1106,6 +1106,15 @@ static void test_router_value(testing & t) {
     const auto blind = learner.choose(46, 2, confidence, false);
     t.assert_true("control forces a route-independent width",
             std::abs(blind.values[1] - blind.values[0]) > 8);
+    t.assert_equal("router needed near crossover", 0u, scored.certain_width(8));
+    t.assert_true("blind decision has a certain width", blind.certain_width(8) != 0);
+    RouterValueTuner::Decision edge{0, 3};
+    edge.values = {0, 7, 16};
+    t.assert_equal("tie with anchor prevents bypass", 0u, edge.certain_width(8));
+    edge.values[2] += 1;
+    t.assert_equal("full width dominates every possible union", 3u, edge.certain_width(8));
+    edge.values = {3, 12, 12};
+    t.assert_equal("interior width wins with tied later score", 2u, edge.certain_width(8));
     const auto cold = learner.choose(256, 2, confidence, true);
     t.assert_true("new KV bucket explores independently", cold.values[0] > cold.values[1]);
     learner.observe(cold, 1, -1, 0, 0, 1, 1000, 1500);

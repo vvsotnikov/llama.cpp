@@ -18,6 +18,19 @@ public:
         uint32_t width;
         Values values{};
         Values confidence{};
+        bool explore = false;
+        uint32_t direct_width = 0;
+
+        uint32_t certain_width(uint32_t top_k) const {
+            // C[j] is the cumulative union outside the anchor. For i < j,
+            // 0 <= C[j]-C[i] <= (j-i)*top_k. Pick the shorter row on ties.
+            const auto first = values.begin();
+            const uint32_t best = std::max_element(first, first + width) - first;
+            for (uint32_t i = 0; i < best; ++i) {
+                if (values[best] - values[i] <= (best-i)*top_k) return 0;
+            }
+            return best + 1;
+        }
     };
 
     Decision choose(uint32_t position, uint32_t width, const Values & confidence, bool use_experts) {
@@ -30,6 +43,7 @@ public:
         }
         // Give each physical width actual timing samples on this device.
         if (cell.rows[fewest].visits < 3 || cell.cycles % 32 == 0) {
+            decision.explore = true;
             decision.values[fewest] = 1024;
             return decision;
         }
@@ -68,11 +82,12 @@ public:
 
     void observe(const Decision & decision, uint32_t rows, int extra, uint32_t tested,
                  uint32_t matches, uint32_t committed, double target_us, double cycle_us) {
-        if (extra < 0 || !rows || rows > decision.width || !committed || target_us <= 0 || cycle_us <= 0) return;
+        if ((extra < 0 && !decision.direct_width) || !rows || rows > decision.width ||
+                !committed || target_us <= 0 || cycle_us <= 0) return;
         auto & cell = cells.at(decision.key);
         auto & cost = cell.rows[rows-1];
-        ++cost.visits;
-        if (cell.cycles > 0) {
+        if (extra >= 0) ++cost.visits;
+        if (extra >= 0 && cell.cycles > 0) {
             // The first observation includes creation of the graph bank.
             const double n = ++cost.samples;
             const double dc = extra - cost.mean_extra;

@@ -553,6 +553,8 @@ Set `LLAMA_SPEC_ROUTER_LIVE` on a server with `-np 1` and `--spec-type draft-mtp
 | `device=N` | Counts the cumulative union beyond the anchor on the GPU and tail-launches the longest affordable prefix. A fixed budget can be checked against `cumulative=N` using the same sampler and input. |
 | `device-auto` | Tunes native proposal lengths and cumulative budgets from committed tokens per elapsed cycle on this device. |
 | `device-value` | Measures target time by physical width and the cost per additional expert from within-width timing variation. The first router maximizes predicted committed-token value minus target cost for each prefix. |
+| `device-fast` | Uses the same value score. If a width wins for every feasible expert union, submits that physical width directly using native verification. Exploration and ambiguous decisions still use the first router. |
+| `device-fast-confidence` | Runs the same direct-dispatch control using draft confidence alone. |
 | `device-confidence` | Uses the same online learner, exploration and physical dispatch with the expert cost coefficient set to zero. |
 | `auto-width` | Learns among native draft lengths, marginal cutoffs, and route-independent retained widths. A native arm chooses its proposal length before drafting and bypasses the split. |
 | `auto-native` | Tunes only native proposal lengths before drafting. It uses the same reward and exploration policy as the joint learner. |
