@@ -4057,6 +4057,12 @@ private:
             if (live && device_mode) {
                 slot.router_proposed = draft.size() + 1;
                 slot.router_kv = slot.prompt.tokens.pos_next();
+                // Every proposal can add at most top-k experts. A hard budget
+                // covering even disjoint routes leaves the native offer intact.
+                if (!router_log_cycles && slot.router_device_budget >= 0 &&
+                        slot.router_device_budget >= int64_t(draft.size()) * llama_model_n_expert_used(llama_get_model(ctx_tgt))) {
+                    slot.router_device_budget = -1;
+                }
                 const uint32_t planned = 1 + std::min(common_speculative_get_draft_params(spec.get(), slot.id).n_max,
                         common_speculative_n_max(spec.get()));
                 if (value_mode && planned <= 8 && slot.router_proposed <= planned && slot.spec_draft_q.size() == draft.size()) {

@@ -584,6 +584,11 @@ last checked draft. They explore each width three times and revisit an
 under-sampled width every 32 cycles. A narrow or unsupported offer can use the
 native verifier. Graph construction on a first encounter costs time.
 
+On the server, a hard budget covering every possible route in the current
+offer uses native verification directly. The bound is the number of proposals
+times the number of experts per token. When cycle diagnostics request actual
+expert counts, the router executes and records the count even for those offers.
+
 The arm-selection learner (`device-auto`, `auto-native`, `auto`, and `auto-width`)
 starts fresh at model load. It keeps separate statistics for the occupied
 position's power-of-two bucket and block width. Its reward is completed tokens per
