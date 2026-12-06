@@ -157,7 +157,7 @@ static __device__ constexpr int calc_experts_per_thread(int n_experts, int warp_
 
     It is intended as fusion of softmax->top-k->get_rows pipeline for MoE models
 */
-template <int n_experts, bool has_bias>
+template <int n_experts, bool has_bias, bool record_selection = false>
 __device__ __forceinline__ void topk_moe_row(const float *         logits,
                               float *               weights,
                               int32_t *             ids,
@@ -166,7 +166,7 @@ __device__ __forceinline__ void topk_moe_row(const float *         logits,
                               const int             n_expert_used,
                               const float           clamp_val,
                               const float           scale_val,
-                              const topk_moe_config config) {
+                              const topk_moe_config config, uint32_t * selected = nullptr) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
 
 #if defined(GGML_USE_MUSA)
@@ -258,6 +258,10 @@ __device__ __forceinline__ void topk_moe_row(const float *         logits,
     //or the raw logits. We do the argmax reduce over n_expert_used, each time marking
     //the expert weight as -inf to exclude from the next iteration
 
+    // With a 256-expert router each lane owns eight experts spaced a warp apart.
+    // Reuse the winning lane's register before it writes the ordinary expert ID.
+    static_assert(!record_selection || (n_experts == 256 && warp_size == 32));
+    [[maybe_unused]] uint32_t membership = 0;
     float wt_sum = 0.f;
 
     float output_weights[experts_per_thread];
@@ -331,10 +335,17 @@ __device__ __forceinline__ void topk_moe_row(const float *         logits,
 
         if ((max_expert & (warp_size - 1)) == threadIdx.x) {
             ids[k] = max_expert;
+            if constexpr (record_selection) {
+                membership |= 1u << (max_expert / warp_size);
+            }
             if (config.with_norm) {
                 wt_sum += max_val;
             }
         }
+    }
+
+    if constexpr (record_selection) {
+        selected[row * warp_size + threadIdx.x] = membership;
     }
 
     if (config.with_norm) {
@@ -445,32 +456,26 @@ static __device__ void trim_qsa_inputs(const ggml_cuda_router_qsa & qsa, int kee
     __syncwarp();
 }
 
-// One warp per candidate row. Every warp reaches the fence, including the
-// unused warps when the offer is shorter than the block.
+// Each resident warp owns one offered row. The first warp selects the suffix.
 template<bool with_qsa>
 static __global__ void topk_moe_prefix_cuda(const float * logits, float * weights, int32_t * ids, float * bias,
                                             int n_rows, int n_expert_used, float clamp_val, float scale_val,
                                             topk_moe_config config, const uint32_t * budget, uint32_t * retained,
                                             const cudaGraphExec_t * suffix, ggml_cuda_router_qsa qsa) {
-    topk_moe_row<256, false>(logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
+    __shared__ uint32_t selected[TOPK_MOE_ROWS_PER_BLOCK * 32];
+    topk_moe_row<256, false, true>(logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val,
+                                  config, selected);
     __syncthreads();
     if (threadIdx.y != 0) {
         return;
     }
-    unsigned seen = 0, anchor = 0;
+    const uint32_t anchor = selected[threadIdx.x];
+    uint32_t added = 0;
     int keep = n_rows;
     const unsigned limit = *budget;
-    for (int row = 0; row < n_rows; ++row) {
-        for (int rank = 0; rank < n_expert_used; ++rank) {
-            const unsigned id = ids[row * 256 + rank];
-            if (threadIdx.x == id / 32) {
-                seen |= 1u << (id % 32);
-            }
-        }
-        if (row == 0) {
-            anchor = seen;
-        }
-        if (static_cast<unsigned>(warp_reduce_sum(__popc(seen & ~anchor))) > limit) {
+    for (int row = 1; row < n_rows; ++row) {
+        added |= selected[row * 32 + threadIdx.x] & ~anchor;
+        if (static_cast<unsigned>(warp_reduce_sum(__popc(added))) > limit) {
             keep = row;
             break;
         }
@@ -521,6 +526,9 @@ static cudaError_t ggml_cuda_bind_router_prefix(cudaGraphNode_t node, int offere
     args[12] = &layout;
     params.func = qsa ? reinterpret_cast<void *>(topk_moe_prefix_cuda<true>) :
                         reinterpret_cast<void *>(topk_moe_prefix_cuda<false>);
+    // Inactive warps could leave topk_moe_row before its logits/IDs alias fence
+    // and meet the outer membership fence. Launch exactly the validated rows.
+    params.blockDim.y = offered;
     params.kernelParams = args;
     return cudaGraphKernelNodeSetParams(node, &params);
 }

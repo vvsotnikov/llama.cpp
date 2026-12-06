@@ -52,10 +52,12 @@ int main() {
 
     // Row one reuses the anchor. Rows two and four each add one distinct
     // expert. Row three reuses the same new expert as row two.
-    constexpr int last[rows] = {7, 7, 100, 100, 255};
+    // All eight anchor IDs belong to one CUDA lane. The two new IDs share
+    // another lane, so they exercise distinct bits in the same lane mask.
+    constexpr int last[rows] = {224, 224, 31, 31, 255};
     std::array<float, rows * experts> data{};
     for (int row = 0; row < rows; ++row) {
-        for (int rank = 0; rank < ranks - 1; ++rank) data[row * experts + rank] = 9.0f - rank;
+        for (int rank = 0; rank < ranks - 1; ++rank) data[row * experts + 32 * rank] = 9.0f - rank;
         data[row * experts + last[row]] = 1.0f;
     }
     ggml_backend_tensor_set(logits, data.data(), 0, sizeof(data));

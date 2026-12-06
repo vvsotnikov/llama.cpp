@@ -489,8 +489,10 @@ Each n-gram implementation has its own parameter:
 
 The CUDA backend exposes a device-selected verification plan for a resident
 256-expert router with eight routes per row and up to eight offered rows.
-The fused first top-k kernel takes the union of each ordered prefix's experts
-and counts the IDs outside the anchor's set. It tail-launches the native CUDA
+The fused first top-k kernel records the winning expert IDs in a warp-local
+bitset for each offered row. The deciding warp reads those masks from shared
+memory, takes the union for each ordered prefix and counts the IDs outside
+the anchor's set. It tail-launches the native CUDA
 suffix compiled for the longest prefix within budget. The selected suffix starts
 after the router and may include the first routed and shared experts, attention,
 recurrent state and the vocabulary head. The parent launch's completion
