@@ -30,6 +30,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cinttypes>
+#include <cstring>
 #include <deque>
 #include <exception>
 #include <memory>
@@ -1163,6 +1164,7 @@ private:
     int router_expert_budget = 0;
     std::string router_live;
     bool router_record = false;
+    bool router_log_cycles = false;
     bool router_joint = false;
     bool router_compare_previous = false;
     uint32_t router_fixed = 0;
@@ -1284,6 +1286,8 @@ private:
         router_joint = false;
         router_compare_previous = false;
         router_record = std::getenv("LLAMA_SPEC_ROUTER_RECORD") != nullptr;
+        const char * stats = std::getenv("LLAMA_SPEC_ROUTER_STATS");
+        router_log_cycles = router_record || router_timing || (stats && std::strcmp(stats, "1") == 0);
         if (const char * value = std::getenv("LLAMA_SPEC_ROUTER_LIVE")) {
             router_live = value;
             router_joint = RouterHorizonTuner::enabled(router_live);
@@ -5273,12 +5277,14 @@ private:
                     if (n_draft > 0) slot.router_previous_match = committed > 1;
                 }
                 if (slot.router_choice) router_tuner.observe(*slot.router_choice, committed, us * 1e-6);
-                SLT_INF(slot, "router_live kv=%d arm=%d proposed=%u rows=%zu committed=%zu wall_us=%" PRId64 " extra=%d direct=%u depth=%u routed_arm=%d\n",
-                        slot.router_kv, slot.router_choice ? int(slot.router_choice->arm) : -1,
-                        slot.router_proposed, n_draft + 1, committed, us, slot.router_extra,
-                        slot.router_value ? slot.router_value->direct_width : 0,
-                        slot.router_horizon ? slot.router_horizon->depth : 0,
-                        slot.router_horizon ? int(slot.router_horizon->routed) : -1);
+                if (router_log_cycles) {
+                    SLT_INF(slot, "router_live kv=%d arm=%d proposed=%u rows=%zu committed=%zu wall_us=%" PRId64 " extra=%d direct=%u depth=%u routed_arm=%d\n",
+                            slot.router_kv, slot.router_choice ? int(slot.router_choice->arm) : -1,
+                            slot.router_proposed, n_draft + 1, committed, us, slot.router_extra,
+                            slot.router_value ? slot.router_value->direct_width : 0,
+                            slot.router_horizon ? slot.router_horizon->depth : 0,
+                            slot.router_horizon ? int(slot.router_horizon->routed) : -1);
+                }
                 slot.router_start = 0;
             };
             for (size_t i = 0; i < ids.size(); ++i) {

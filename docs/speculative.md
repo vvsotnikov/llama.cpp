@@ -590,7 +590,8 @@ position's power-of-two bucket and block width. Its reward is completed tokens p
 wall-clock second from draft preparation through verification, state commit and token processing. It begins with native verification,
 explores each arm three times, then continues exploring on one in sixteen choices.
 A model or quantization change requires its own observations. Enable
-`LLAMA_SPEC_ROUTER_RECORD=1` to capture offered token IDs for diagnostic replay.
+`LLAMA_SPEC_ROUTER_STATS=1` to log each decision and its elapsed time. The learner updates with cycle logging disabled.
+`LLAMA_SPEC_ROUTER_RECORD=1` also records the offered token IDs for diagnostic replay.
 
 The continuation requires a supported Qwen4 recurrent first layer, recurrent replay space
 for the offered block and a single target sequence. An unavailable boundary uses ordinary
