@@ -6,10 +6,30 @@
 // Bound the increase in that same cumulative union between consecutive prefixes.
 #define GGML_ROUTER_PREFIX_EXTENSION (UINT32_MAX - 2u)
 
+// A prefix always includes the anchor. A cumulative bound through proposal j
+// cannot be exceeded when it covers j * top_k new experts. An extension adds
+// at most top_k. Unconstrained value scoring can choose any physical width.
+static inline int ggml_router_first_width(int offered, uint32_t top_k, uint32_t budget, const float * values) {
+    if (!values) {
+        const uint32_t guaranteed = budget / top_k;
+        return guaranteed < (uint32_t) (offered - 1) ? 1 + (int) guaranteed : offered;
+    }
+    if (budget != GGML_ROUTER_PREFIX_EXTENSION && budget != GGML_ROUTER_PREFIX_LIMITS) {
+        return 1;
+    }
+    for (int row = 1; row < offered; ++row) {
+        const uint32_t max_extra = budget == GGML_ROUTER_PREFIX_EXTENSION ? top_k : (uint32_t) row * top_k;
+        if (!(values[row] >= (float) max_extra)) {
+            return row;
+        }
+    }
+    return offered;
+}
+
 // Optional single-device Qwen4 verification procedures. The last graph is the
 // ordinary wide suffix. The other allocated graphs specialize its row count.
 // A backend advertising ggml_router_create_sparse also accepts leading null
-// suffixes for widths proved unreachable under a hard budget.
+// suffixes for widths proved unreachable under the active router bounds.
 // Tensors and their storage outlive the plan. Call finish after synchronizing
 // the backend and before launching another offer in the same context.
 struct ggml_router_bank;

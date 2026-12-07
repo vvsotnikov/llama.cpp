@@ -5483,8 +5483,8 @@ void llama_context::prepare_router_suffix(const llm_graph_params & params) {
     // Before the first unaffordable row each proposal can add at most top_k
     // experts. The retained width includes the anchor. Equality is affordable.
     const uint32_t top_k = model.hparams.n_expert_used(0);
-    int first_width = state.sparse_supported && !state.values
-        ? 1 + int(std::min<uint32_t>(uint32_t(width - 1), state.budget / top_k)) : 1;
+    int first_width = state.sparse_supported
+        ? ggml_router_first_width(width, top_k, state.budget, state.values) : 1;
     const bool expand = state.bank && state.extend && first_width < state.first_width;
     if (state.attempted && first_width < state.first_width && !expand) {
         state.invalidate();

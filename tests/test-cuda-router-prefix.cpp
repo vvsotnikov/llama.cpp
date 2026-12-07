@@ -22,6 +22,14 @@ static void cuda_check(cudaError_t status) {
 }
 
 int main() {
+    std::array<float, 8> bounds = {0, 8, 16, 24, 32, 40, 48, 55};
+    check(ggml_router_first_width(8, 8, GGML_ROUTER_PREFIX_LIMITS, bounds.data()) == 7, "final prefix can cross");
+    bounds[7] = 56;
+    check(ggml_router_first_width(8, 8, GGML_ROUTER_PREFIX_LIMITS, bounds.data()) == 8, "equality is affordable");
+    bounds[2] = 7;
+    check(ggml_router_first_width(8, 8, GGML_ROUTER_PREFIX_EXTENSION, bounds.data()) == 2, "extension can cross");
+    check(ggml_router_first_width(8, 8, 0, bounds.data()) == 1, "value scoring can choose the anchor");
+    check(ggml_router_first_width(8, 8, 38, nullptr) == 5, "hard cumulative budget");
     ggml_backend_load_all();
     auto reg = ggml_backend_reg_by_name("CUDA");
     if (!reg || ggml_backend_reg_dev_count(reg) == 0) return 77;

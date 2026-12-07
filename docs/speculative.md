@@ -592,6 +592,12 @@ to select among those widths. If a later budget can select a missing width,
 the runtime adds the newly reachable suffixes before submitting that offer.
 The existing parent and suffix executables keep their original addresses.
 
+For per-prefix bounds, CUDA also skips graphs for widths below the earliest
+possible stop. Proposal j can add at most j times top-k experts beyond the
+anchor, or top-k more than the preceding prefix. For example, a rule that
+always admits six proposals and tests the seventh needs suffixes for seven
+and eight rows. Later rules can extend that same plan to smaller widths.
+
 On the server, a hard budget covering every possible route in the current
 offer uses native verification directly. The bound is the number of proposals
 times the number of experts per token. When cycle diagnostics request actual
