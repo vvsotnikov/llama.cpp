@@ -473,16 +473,25 @@ static __global__ void topk_moe_prefix_cuda(const float * logits, float * weight
     const uint32_t anchor = selected[threadIdx.x];
     uint32_t added = 0;
     const unsigned limit = *budget;
+    const bool feedback = with_values && limit == GGML_ROUTER_PREFIX_FEEDBACK;
+    const unsigned hard_limit = feedback ? unsigned(values[0]) : limit;
+    unsigned next_cost = (n_rows - 1) * n_expert_used;
     const bool compare_values = with_values && limit == UINT32_MAX;
     const bool prefix_limits = with_values && limit >= GGML_ROUTER_PREFIX_EXTENSION;
     const bool extension = with_values && limit == GGML_ROUTER_PREFIX_EXTENSION;
     int keep = compare_values ? 1 : n_rows;
-    unsigned cost = 0;
+    unsigned cost = 0, packed_curve = 0;
     float best = compare_values ? values[0] : 0.0f;
     for (int row = 1; row < n_rows; ++row) {
         added |= selected[row * 32 + threadIdx.x] & ~anchor;
         const unsigned extra = warp_reduce_sum(__popc(added));
-        if (compare_values) {
+        if (with_values && limit == GGML_ROUTER_PREFIX_CURVE) {
+            // Continue measuring the union after the first rejection. Its
+            // suffix choice stays fixed from the first unaffordable prefix.
+            packed_curve |= (extra - cost) << (4 * (row - 1));
+            if (keep == n_rows && float(extra) > values[row]) keep = row;
+            cost = extra;
+        } else if (compare_values) {
             const float net = values[row] - extra;
             if (net > best) {
                 keep = row + 1;
@@ -491,7 +500,8 @@ static __global__ void topk_moe_prefix_cuda(const float * logits, float * weight
             }
         } else {
             const unsigned charged = extension ? extra - cost : extra;
-            if (prefix_limits ? float(charged) > values[row] : extra > limit) {
+            if (prefix_limits ? float(charged) > values[row] : extra > hard_limit) {
+                next_cost = extra;
                 keep = row;
                 break;
             }
@@ -499,7 +509,7 @@ static __global__ void topk_moe_prefix_cuda(const float * logits, float * weight
         }
     }
     if constexpr (with_values) {
-        if (threadIdx.x == 0) *selected_cost = cost;
+        if (threadIdx.x == 0) *selected_cost = limit == GGML_ROUTER_PREFIX_CURVE ? packed_curve : feedback ? cost | (next_cost << 8) : cost;
     }
     if constexpr (with_qsa) {
         trim_qsa_inputs(qsa, keep, n_rows);

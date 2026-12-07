@@ -631,19 +631,31 @@ kernel void kernel_qwen4_router_prefix(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (row != 0) return;
     uint anchor = lane < 8 ? words[0][lane] : 0, seen = anchor;
-    uint keep = 1, extra = 0;
+    const bool feedback = p.budget == 0xfffffffcu;
+    const uint hard_limit = feedback ? uint(p.values[0]) : p.budget;
+    uint keep = 1, extra = 0, next_cost = (p.offered - 1) * 8;
+    uint packed_curve = 0;
     float best = p.values[0];
     for (uint r = 1; r < p.offered; ++r) {
         if (lane < 8) seen |= words[r][lane];
         uint cost = simd_sum(popcount(seen & ~anchor));
+        if (p.budget == 0xfffffffbu) {
+            packed_curve |= (cost - extra) << (4 * (r - 1));
+            if (keep == r && float(cost) <= p.values[r]) keep = r + 1;
+            extra = cost;
+            continue;
+        }
         const uint charged = p.budget == 0xfffffffdu ? cost - extra : cost;
-        if (p.budget != 0xffffffffu && (p.budget >= 0xfffffffdu ? float(charged) > p.values[r] : cost > p.budget)) break;
+        if (p.budget != 0xffffffffu && (p.budget >= 0xfffffffdu ? float(charged) > p.values[r] : cost > hard_limit)) {
+            next_cost = cost;
+            break;
+        }
         float value = p.values[r] - float(cost);
         if (p.budget != 0xffffffffu || value > best) {
             keep = r+1; extra = cost; best = value;
         }
     }
-    if (!lane) choice = uint4(p.ranges[keep-1], keep, extra);
+    if (!lane) choice = uint4(p.ranges[keep-1], keep, p.budget == 0xfffffffbu ? packed_curve : feedback ? extra | (next_cost << 8) : extra);
     if (keep == p.offered) return;
 
     // Project the four position planes and sparse-attention inputs in place.

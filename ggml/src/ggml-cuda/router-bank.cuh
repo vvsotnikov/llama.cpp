@@ -139,11 +139,13 @@ static bool ggml_cuda_router_extend(ggml_router_bank * bank, ggml_cgraph * const
 static ggml_status ggml_cuda_router_execute(ggml_router_bank * bank, uint32_t budget, const float * values) {
     // A caller changing the policy must first make every newly reachable
     // width available. Never dispatch a missing device graph.
+    const bool feedback = values && budget == GGML_ROUTER_PREFIX_FEEDBACK;
+    if (feedback && !(values[0] >= 0 && values[0] <= 56)) return GGML_STATUS_FAILED;
     if (bank->first_width > 1 && ggml_router_first_width(bank->offered, 8, budget, values) < bank->first_width) {
         return GGML_STATUS_FAILED;
     }
-    bank->host->budget = values ? (budget >= GGML_ROUTER_PREFIX_EXTENSION ? budget : UINT32_MAX)
-                                : std::min(budget, GGML_ROUTER_PREFIX_EXTENSION - 1);
+    bank->host->budget = values ? (budget >= GGML_ROUTER_PREFIX_CURVE ? budget : UINT32_MAX)
+                                : std::min(budget, GGML_ROUTER_PREFIX_CURVE - 1);
     bank->host->retained = 0;
     if (values) std::copy_n(values, bank->offered, bank->host->values);
     return ggml_cuda_router_launch(bank->backend, bank->executable) == cudaSuccess ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;

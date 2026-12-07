@@ -543,6 +543,12 @@ ctest --test-dir build -R '^test-cuda-router-prefix$' --output-on-failure
 The test captures the native GGML router and runs a single uploaded plan with
 several budgets. It checks reused experts across nonadjacent rows, the original
 router weights, and a distinct write witness for each possible suffix.
+For online calibration, the first router can also report the cumulative union
+for every candidate prefix. Its existing result word holds the number of new
+experts added by each proposal in successive four-bit fields. The first
+prefix exceeding its bound fixes the retained width for the rest of the pass.
+A separate result bit tells the caller when the call prepared new graphs.
+The CUDA test checks these counts against independently constructed expert sets.
 
 ## Experimental Qwen4 live first-router cutoff
 

@@ -186,6 +186,7 @@ struct llama_context::router_bank_state {
         std::swap(epoch, ctx.router_epoch);
     }
     bool submitted = false;
+    bool prepared = false;
     bool attempted = false;
     bool sparse_supported = false;
     int first_width = 1;
@@ -5483,8 +5484,7 @@ void llama_context::prepare_router_suffix(const llm_graph_params & params) {
     // Before the first unaffordable row each proposal can add at most top_k
     // experts. The retained width includes the anchor. Equality is affordable.
     const uint32_t top_k = model.hparams.n_expert_used(0);
-    int first_width = state.sparse_supported
-        ? ggml_router_first_width(width, top_k, state.budget, state.values) : 1;
+    int first_width = state.sparse_supported ? ggml_router_first_width(width, top_k, state.budget, state.values) : 1;
     const bool expand = state.bank && state.extend && first_width < state.first_width;
     if (state.attempted && first_width < state.first_width && !expand) {
         state.invalidate();
@@ -5523,6 +5523,7 @@ void llama_context::prepare_router_suffix(const llm_graph_params & params) {
             state.bank = state.create(backend, state.prefix, graphs.data(), width, mctx->get_idx()->get_n_kv());
         }
         state.first_width = first_width;
+        state.prepared = true;
         LLAMA_LOG_DEBUG("%s: width %d, first width %d, captured %d suffixes, plan %s\n",
                 __func__, width, first_width, rows-first_width+int(!expand && rows==end), state.bank ? "ready" : "unavailable");
         if (!state.bank) {
@@ -5548,6 +5549,7 @@ int llama_context::router_decode(const llama_batch_ext & batch, uint32_t budget,
     const int offered = batch.tokens.size();
     retained = offered;
     extra = -1;
+    if (values && budget == GGML_ROUTER_PREFIX_FEEDBACK && !(values[0] >= 0 && values[0] <= 56)) return -1;
     auto native = [&]() {
         auto status = decode(batch);
         if (!status) synchronize();
@@ -5580,12 +5582,15 @@ int llama_context::router_decode(const llama_batch_ext & batch, uint32_t budget,
             if (ggml_backend_get_device(backend) != device) continue;
             auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
             if (ggml_backend_reg_get_proc_address(reg, "ggml_router_create")) {
-                router_backend_supported = 1;
+                router_backend_supported = ggml_backend_reg_get_proc_address(reg, "ggml_router_finish_curve") ? 3 :
+                        ggml_backend_reg_get_proc_address(reg, "ggml_router_finish_feedback") ? 2 : 1;
                 break;
             }
         }
     }
-    if (!router_backend_supported) return native();
+    if (!router_backend_supported ||
+            (values && budget == GGML_ROUTER_PREFIX_FEEDBACK && router_backend_supported < 2) ||
+            (values && budget == GGML_ROUTER_PREFIX_CURVE && router_backend_supported < 3)) return native();
     auto * idx = static_cast<llama_memory_hybrid_idx *>(memory.get())->get_mem_idx();
     if (!idx || idx->get_cells(0).seq_pos_get(0).empty() || idx->get_cells(0).seq_pos_get(0).begin()->second != 0) {
         return native();
@@ -5616,12 +5621,15 @@ int llama_context::router_decode(const llama_batch_ext & batch, uint32_t budget,
     state.budget = budget;
     state.values = values;
     state.submitted = false;
+    state.prepared = false;
     router_verify_prefix(batch, 0, true, offered, true, true);
     int status = decode(batch);
     state.prefix = nullptr;
     synchronize();
     if (status || !state.submitted) return status;
     retained = state.finish(state.bank, &extra);
+    if (values && budget == GGML_ROUTER_PREFIX_FEEDBACK && state.prepared && extra >= 0) extra |= 1 << 16;
+    if (values && budget == GGML_ROUTER_PREFIX_CURVE && state.prepared && extra >= 0) extra |= 1 << 28;
     if (retained < 1 || retained > offered) return -3;
     if (retained < offered) {
         auto * rec = static_cast<llama_memory_hybrid *>(memory.get())->get_mem_recr();
@@ -5636,6 +5644,17 @@ int llama_context::router_decode(const llama_batch_ext & batch, uint32_t budget,
 int32_t llama_router_decode(llama_context * ctx, const llama_batch_ext * batch, uint32_t budget, const float * values, int32_t * retained, int32_t * extra) {
     if (!ctx || !batch || !retained || !extra) return -1;
     return ctx->router_decode(*batch, budget, values, *retained, *extra);
+}
+
+int32_t llama_router_decode_budget(llama_context * ctx, const llama_batch_ext * batch, uint32_t budget,
+        int32_t * retained, llama_router_budget_feedback * feedback) {
+    if (!ctx || !batch || !retained || !feedback || budget > 56) return -1;
+    *feedback = {-1, -1, false};
+    float values[8] = { float(budget) };
+    int extra = -1;
+    const int status = ctx->router_decode(*batch, GGML_ROUTER_PREFIX_FEEDBACK, values, *retained, extra);
+    if (!status && extra >= 0) *feedback = {extra & 255, (extra >> 8) & 255, bool(extra & (1 << 16))};
+    return status;
 }
 
 int32_t llama_router_verify_live(llama_context * ctx, const llama_batch_ext * batch, int32_t marginal, int32_t row_limit) {

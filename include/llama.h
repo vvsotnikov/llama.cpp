@@ -1123,6 +1123,12 @@ extern "C" {
     // extra is -1 when the native fallback handled the offer.
     LLAMA_API int32_t llama_router_decode(struct llama_context * ctx, const struct llama_batch_ext * batch,
             uint32_t cumulative_budget, const float * prefix_values, int32_t * retained, int32_t * extra);
+    // Equivalent routed budgets for this offer are [first, end). Budgets which
+    // cover the maximum possible union can use native verification separately.
+    // A negative first indicates native fallback.
+    struct llama_router_budget_feedback { int32_t first, end; bool prepared; };
+    LLAMA_API int32_t llama_router_decode_budget(struct llama_context * ctx, const struct llama_batch_ext * batch,
+            uint32_t budget, int32_t * retained, struct llama_router_budget_feedback * feedback);
     // Independent historical preview. Keeps the crossing input row.
     LLAMA_API int32_t llama_router_verify_prefix(struct llama_context * ctx, const struct llama_batch_ext * batch, int32_t budget);
 

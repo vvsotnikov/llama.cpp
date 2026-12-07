@@ -5,16 +5,26 @@
 #define GGML_ROUTER_PREFIX_LIMITS (UINT32_MAX - 1u)
 // Bound the increase in that same cumulative union between consecutive prefixes.
 #define GGML_ROUTER_PREFIX_EXTENSION (UINT32_MAX - 2u)
+// Hard budget in values[0]. Report the retained and first unaffordable unions in bytes 0 and 1.
+#define GGML_ROUTER_PREFIX_FEEDBACK (UINT32_MAX - 3u)
+// Per-row cumulative bounds as for PREFIX_LIMITS. For diagnostics, encode the union
+// increase of each proposal in successive four-bit fields of the existing result.
+#define GGML_ROUTER_PREFIX_CURVE (UINT32_MAX - 4u)
 
 // A prefix always includes the anchor. A cumulative bound through proposal j
 // cannot be exceeded when it covers j * top_k new experts. An extension adds
 // at most top_k. Unconstrained value scoring can choose any physical width.
 static inline int ggml_router_first_width(int offered, uint32_t top_k, uint32_t budget, const float * values) {
+    if (values && budget == GGML_ROUTER_PREFIX_FEEDBACK) {
+        if (!(values[0] >= 0 && values[0] <= 56)) return 1;
+        budget = (uint32_t)values[0];
+        values = NULL;
+    }
     if (!values) {
         const uint32_t guaranteed = budget / top_k;
         return guaranteed < (uint32_t) (offered - 1) ? 1 + (int) guaranteed : offered;
     }
-    if (budget != GGML_ROUTER_PREFIX_EXTENSION && budget != GGML_ROUTER_PREFIX_LIMITS) {
+    if (budget != GGML_ROUTER_PREFIX_EXTENSION && budget != GGML_ROUTER_PREFIX_LIMITS && budget != GGML_ROUTER_PREFIX_CURVE) {
         return 1;
     }
     for (int row = 1; row < offered; ++row) {

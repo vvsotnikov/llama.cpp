@@ -30,6 +30,19 @@ int main() {
     check(ggml_router_first_width(8, 8, GGML_ROUTER_PREFIX_EXTENSION, bounds.data()) == 2, "extension can cross");
     check(ggml_router_first_width(8, 8, 0, bounds.data()) == 1, "value scoring can choose the anchor");
     check(ggml_router_first_width(8, 8, 38, nullptr) == 5, "hard cumulative budget");
+
+    // Forced full and one-short calibration use exactly the same sparse graph bounds as the live policy.
+    for (int n = 2; n <= 8; ++n) {
+        float limits[8] = {};
+        for (int j = 1; j < n; ++j) limits[j] = float(8*j);
+        check(ggml_router_first_width(n, 8, GGML_ROUTER_PREFIX_CURVE, limits) == n, "full curve keeps every row");
+        for (int j = n-1; j >= 1; --j) {
+            limits[j] -= 1;
+            check(ggml_router_first_width(n, 8, GGML_ROUTER_PREFIX_CURVE, limits) == j, "calibration width can cross");
+            check(ggml_router_first_width(n, 8, GGML_ROUTER_PREFIX_LIMITS, limits) == j, "live width can cross");
+        }
+    }
+
     ggml_backend_load_all();
     auto reg = ggml_backend_reg_by_name("CUDA");
     if (!reg || ggml_backend_reg_dev_count(reg) == 0) return 77;
@@ -243,6 +256,43 @@ int main() {
         for (int i = 1; i <= rows; ++i) {
             check(result[i+1] == uint32_t(i == chosen ? chosen : 0), "scored plan ran a discarded suffix");
         }
+    }
+    for (uint32_t cap : {0u, 1u, 2u, 31u}) {
+        scores data{};
+        data.value[0] = float(cap);
+        std::array<uint32_t, rows + 2> result{};
+        result[0] = GGML_ROUTER_PREFIX_FEEDBACK;
+        cuda_check(cudaMemcpyAsync(gpu, &input, sizeof(input), cudaMemcpyHostToDevice, stream));
+        cuda_check(cudaMemcpyAsync(scored, &data, sizeof(data), cudaMemcpyHostToDevice, stream));
+        cuda_check(cudaMemcpyAsync(device, result.data(), sizeof(result), cudaMemcpyHostToDevice, stream));
+        cuda_check(cudaGraphLaunch(value_exec, stream));
+        cuda_check(cudaMemcpyAsync(result.data(), device, sizeof(result), cudaMemcpyDeviceToHost, stream));
+        cuda_check(cudaMemcpyAsync(&data, scored, sizeof(data), cudaMemcpyDeviceToHost, stream));
+        cuda_check(cudaStreamSynchronize(stream));
+        const uint32_t first = data.cost & 255, end = data.cost >> 8;
+        const uint32_t w = cap == 0 ? 2 : cap == 1 ? 4 : 5;
+        check(result[1] == w && first <= cap && cap < end, "budget outside the reported interval");
+        for (uint32_t b = 0; b < 32; ++b) {
+            const uint32_t expected = b == 0 ? 2 : b == 1 ? 4 : 5;
+            check((first <= b && b < end) == (expected == w), "incorrect budget equivalence interval");
+        }
+        for (uint32_t j = 1; j <= rows; ++j) check(result[j+1] == (j == w ? w : 0), "wrong feedback suffix");
+    }
+    for (int width = 1; width <= rows; ++width) {
+        scores data{};
+        std::fill_n(data.value, rows, 56.0f);
+        if (width < rows) data.value[width] = -1.0f;
+        std::array<uint32_t, rows + 2> result{};
+        result[0] = GGML_ROUTER_PREFIX_CURVE;
+        cuda_check(cudaMemcpyAsync(gpu, &input, sizeof(input), cudaMemcpyHostToDevice, stream));
+        cuda_check(cudaMemcpyAsync(scored, &data, sizeof(data), cudaMemcpyHostToDevice, stream));
+        cuda_check(cudaMemcpyAsync(device, result.data(), sizeof(result), cudaMemcpyHostToDevice, stream));
+        cuda_check(cudaGraphLaunch(value_exec, stream));
+        cuda_check(cudaMemcpyAsync(result.data(), device, sizeof(result), cudaMemcpyDeviceToHost, stream));
+        cuda_check(cudaMemcpyAsync(&data, scored, sizeof(data), cudaMemcpyDeviceToHost, stream));
+        cuda_check(cudaStreamSynchronize(stream));
+        check(result[1] == uint32_t(width) && data.cost == 0x1010u, "incorrect full prefix curve");
+        for (int j = 1; j <= rows; ++j) check(result[j+1] == (j == width ? uint32_t(width) : 0), "wrong curve suffix");
     }
     destroy(value_plan);
     cuda_check(cudaFree(scored));
