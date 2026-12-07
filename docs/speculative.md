@@ -566,6 +566,11 @@ Set `LLAMA_SPEC_ROUTER_LIVE` on a server with `-np 1` and `--spec-type draft-mtp
 | Value | Behavior |
 |---|---|
 | `device=N` | Counts the cumulative union beyond the anchor on the GPU and tail-launches the longest affordable prefix. A fixed budget can be checked against `cumulative=N` using the same sampler and input. |
+| `device-budget` | Holds the real draft horizon fixed. After drafting, learns a cumulative expert budget from the observed committed tokens and elapsed cycle time. Budgets giving the same physical prefix share an observation. |
+| `device-budget-single` | Uses the same exploration distribution, graph and timing, and credits only the selected integer budget. |
+| `device-increment` | Learns the difference in elapsed cycle time between adjacent physical widths on this device. Both widths are priced against the candidate's cumulative expert union beyond the anchor. |
+| `device-increment-imputed` | Fits the same incremental cost, acceptance and dispatch overhead. For serving decisions it substitutes the confidence-conditioned mean cumulative union at each prefix. |
+| `device-increment-confidence` | Uses the same online width calibration and acceptance estimates and treats incremental time as independent of the union. |
 | `device-auto` | Tunes native proposal lengths and cumulative budgets from committed tokens per elapsed cycle on this device. |
 | `device-value` | Measures target time by physical width and the cost per additional expert from within-width timing variation. At each candidate row the first router compares the cumulative extra experts with the fitted value of this prefix over the anchor. It stops at the first excess. A later proposal can never reopen a closed prefix. |
 | `device-fast` | Uses the same value score. If a width wins for every feasible expert union, submits that physical width directly using native verification. Exploration and ambiguous decisions still use the first router. |
@@ -583,6 +588,25 @@ Set `LLAMA_SPEC_ROUTER_LIVE` on a server with `-np 1` and `--spec-type draft-mtp
 | `marginal=N` | Retains the anchor, then stops before the first row introducing more than N previously unseen first-layer routed experts in this block. |
 | `rows=N` | Uses the same stage and retains up to N rows independent of routing. A full-block cap measures the cost of the boundary. |
 | `replay` | Takes successive row caps from the whitespace-separated positive integers in `LLAMA_SPEC_ROUTER_WIDTH_FILE`, cycling at EOF. Use a shuffled or rotated donor sequence to measure the value of the routing signal. |
+
+The increment modes learn during generation. Each occupied-KV power-of-two bucket and
+pre-draft horizon has its own cost and acceptance estimates. Calibration assigns the
+full horizon half the time and otherwise draws a shorter physical width uniformly.
+The assignment is clipped when drafting ends early. One trial in every four draws
+of a width uses ordinary verification. Routed trials measure the cumulative expert
+union at every prefix and run only the assigned suffix. The tuner compares native
+and routed target timings at the same width to price the consultation.
+
+Complete offers supply adjacent-width timing samples. Graph preparation is excluded
+from fitting. Warmup targets 16 usable samples per row in the horizon, with at most
+32 attempts per row. Subsequent offers explore with probability 1/16. The setup and
+exploration costs are part of serving latency.
+
+For each proposal the tuner estimates acceptance from its position and sampled
+probability. It compares expected tokens gained with the incremental cycle time at
+that prefix's cumulative union. Calibration also estimates whether observing the
+actual count can repay its share of the consultation cost. If the physical width is
+already determined, the server submits it to the native verifier directly.
 
 The value and confidence modes learn separately for each 256 occupied positions
 and offered width. They observe acceptance only through the first rejection or
@@ -608,6 +632,17 @@ On the server, a hard budget covering every possible route in the current
 offer uses native verification directly. The bound is the number of proposals
 times the number of experts per token. When cycle diagnostics request actual
 expert counts, the router executes and records the count even for those offers.
+
+For the fixed-horizon budget learner, the first router returns the retained union
+and the union that first exceeds budget in its existing result word. A full
+routed offer reports the maximum possible union as the endpoint. The budget
+covering that maximum uses the ordinary verifier and has a separate rate.
+The learner weights each observation by the inverse probability of selecting
+any budget in its measured interval. Per occupied KV bucket and actual offer
+width, it starts with native measurements, explores uniformly over routed
+budgets and native, and then revisits these choices on one in eight cycles.
+Measurements that prepare or extend a graph are excluded from the steady-state
+fit. Their elapsed time remains part of actual request latency.
 
 The arm-selection learner (`device-auto`, `auto-native`, `auto`, and `auto-width`)
 starts fresh at model load. It keeps separate statistics for the occupied

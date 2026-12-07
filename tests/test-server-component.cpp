@@ -7,6 +7,8 @@
 #include "../tools/server/server-schema.h"
 #include "../tools/server/server-slot-sched.h"
 #include "../tools/server/server-router-value.h"
+#include "../tools/server/server-router-budget.h"
+#include "../tools/server/server-router-increment.h"
 
 #include <algorithm>
 #include <cmath>
@@ -1087,6 +1089,146 @@ static void test_pcm_f32_to_s16(testing & t) {
     t.assert_true ("empty",          pcm_f32_to_s16(nullptr, 0).empty());
 }
 
+static void test_router_budget(testing & t) {
+    for (bool share : {false, true}) {
+        RouterBudgetTuner learner;
+        auto native = learner.choose(2048, 3, 8);
+        t.assert_equal("initial native two-draft verification", 16, native.budget);
+        learner.observe(native, -1, -1, 2, 20, share);
+        for (int i = 0; i < 2; ++i) {
+            native = learner.choose(2048, 3, 8);
+            t.assert_true("unobserved backend fallback does not advance calibration", native.exploration == 0);
+            learner.observe(native, 16, 17, 2, 20, share);
+        }
+
+        // Budget three selected the same physical rows as budgets zero through seven.
+        auto probe = learner.choose(2049, 3, 8);
+        t.assert_true("native control has separate calibration mass", probe.probability(16, 17) == .5);
+        t.assert_true("probability includes all budgets selecting these rows", probe.probability(0, 8) == .25);
+        probe.budget = 3;
+        for (int i = 0; i < 3; ++i) {
+            learner.observe(probe, 0, 8, 2, 10, share);
+        }
+        // Ties prefer the highest observed budget. Unseen actions cannot win.
+        t.assert_equal("credit the equivalent interval or just the sampled action", share ? 7 : 3,
+                learner.choose(2050, 3, 8).incumbent);
+        t.assert_equal("fresh KV bucket starts native", 16, learner.choose(4096, 3, 8).incumbent);
+        t.assert_equal("fresh offer width starts native", 48, learner.choose(2048, 7, 8).incumbent);
+    }
+}
+
+static void test_router_increment(testing & t) {
+    RouterIncrementTuner::Probs q{.6f};
+    for (bool shared_cost : {false, true}) {
+        RouterIncrementTuner learner;
+        for (int i = 0; i < 128; ++i) {
+            auto plan = learner.choose(2048, 2, 2, q, true);
+            const int width = 1 + i % 2, count = 8 * ((i/2) % 2);
+            plan.native_probe = false;
+            plan.probe = width;
+            // Traffic shared by the two widths cancels out of the intervention.
+            const double us = 1000 + 100*count + (width == 2 && !shared_cost ? 300*count : 0);
+            learner.observe(plan, width, count, width, width, us, true);
+        }
+        const auto plan = learner.choose(2100, 2, 2, q, true, false);
+        if (shared_cost) {
+            t.assert_equal("common expert traffic always keeps the proposal", 2, plan.direct);
+        } else {
+            t.assert_equal("uncertain incremental cost requires the router", 0, plan.direct);
+            t.assert_true("observed low and high unions select different widths", plan.bounds[1] >= 0 && plan.bounds[1] < 8);
+        }
+        t.assert_equal("a fresh context bucket keeps the native width", 2,
+                learner.choose(8192, 2, 2, q, true, false).direct);
+    }
+    // Change only the execution path's cost at a fixed width. Small and
+    // large expert unions remain equally likely for each width and path.
+    for (double premium : {-100., 0., 10000.}) {
+        RouterIncrementTuner learner;
+        for (int i = 0; i < 256; ++i) {
+            const int width = 1 + i % 2, count = 8*((i/2)%2);
+            const bool native = (i/4)%4 == 0;
+            auto sample = learner.choose(2048, 2, 2, q, true);
+            sample.probe = width;
+            sample.native_probe = native;
+            const double cycle = 1000 + 100*count + (width == 2 ? 300*count : 0);
+            const double target = 1000 + 100*width + (native ? 0 : premium);
+            learner.observe(sample, width, native ? -1 : count, width, width, cycle, true, target);
+        }
+        const auto plan = learner.choose(2048, 2, 2, q, true, false);
+        t.assert_true("recovers positive execution overhead at matched widths",
+                std::abs(plan.dispatch_us - std::max(0.,premium)) < 1e-6);
+        t.assert_equal("only inexpensive union checks use the router", premium <= 0, plan.direct == 0);
+        const auto blind = learner.choose(2048, 2, 2, q, true, false, true);
+        t.assert_true("imputed union always has a direct physical width", blind.direct > 0);
+        if (premium > 0) t.assert_equal("costly check and imputed control agree", blind.direct, plan.direct);
+    }
+    RouterIncrementTuner unsupported;
+    auto pilot = unsupported.choose(2048, 2, 2, q, true);
+    for (int i = 0; i < 2; ++i) pilot = unsupported.choose(2048, 2, 2, q, true);
+    t.assert_true("calibration tries an assigned physical width", pilot.probe > 0);
+    pilot.native_probe = false;
+    unsupported.observe(pilot, 2, -1, 2, 2, 1000, true);
+    for (int i = 0; i < 32; ++i) {
+        t.assert_equal("native fallback holds off another probe", 2, unsupported.choose(2048, 2, 2, q, true).direct);
+    }
+    t.assert_true("a later supported geometry can resume training", unsupported.choose(2048, 2, 2, q, true).probe > 0);
+
+    RouterIncrementTuner seeded;
+    RouterIncrementTuner::Probs probabilities{.8f, .8f, .8f, .8f, .8f, .8f};
+    // An expensive first extension makes the earlier cutoff observable even
+    // when the drafter stops or loses confidence metadata further ahead.
+    for (int i = 0; i < 448; ++i) {
+        const int width = 1 + i % 7;
+        const int added = (i / 7) % 2 ? 8 : 0;
+        auto plan = seeded.choose(2048, 7, 7, probabilities, true);
+        plan.native_probe = false;
+        plan.probe = width;
+        const double elapsed = 500 + (width > 1 ? 3000 + 300*added : 0);
+        seeded.observe(plan, width, added, 1, 1, elapsed, true);
+    }
+    const auto full = seeded.choose(2048, 7, 7, probabilities, true, false);
+    t.assert_true("learned an early cutoff", full.bounds[1] < 8);
+    auto physical_width = [](const auto & plan, int added) {
+        if (plan.direct) return plan.direct;
+        for (int j = 1; j < plan.offered; ++j) {
+            if (added > plan.bounds[j]) return j;
+        }
+        return plan.offered;
+    };
+    for (int n = 2; n < 7; ++n) {
+        const auto clipped = seeded.choose(2048, 7, n, probabilities, true, false);
+        t.assert_equal("same pre-draft cell for short offers", full.key, clipped.key);
+        for (int j = 1; j < n; ++j) t.assert_equal("prefix threshold survives clipping", full.bounds[j], clipped.bounds[j]);
+        for (int c = 0; c <= 8; ++c) {
+            t.assert_equal("short offer applies the same stopping rule", std::min(n, physical_width(full,c)), physical_width(clipped,c));
+        }
+    }
+    auto malformed = probabilities;
+    malformed[1] = 0;
+    const auto partial = seeded.choose(2048, 7, 7, malformed, true, false);
+    t.assert_equal("unavailable later probability preserves the first threshold", full.bounds[1], partial.bounds[1]);
+    t.assert_equal("an earlier cut survives unavailable later probabilities", 1, physical_width(partial,8));
+    t.assert_true("a different pre-draft horizon has its own cell", seeded.choose(2048, 6, 6, probabilities,true,false).key != full.key);
+
+    RouterIncrementTuner long_stream, short_stream;
+    std::array<int,7> counts{}, native_counts{};
+    for (int i = 0; i < 2048; ++i) {
+        const auto a = long_stream.choose(2048, 7, 7, probabilities, true);
+        const auto b = short_stream.choose(2048, 7, 3, probabilities, true);
+        t.assert_equal("random width assignment commutes with clipping", std::min(a.probe,3), b.probe);
+        t.assert_equal("native control assignment commutes with clipping", a.native_probe, b.native_probe);
+        if (a.probe) {
+            const int w = a.probe-1;
+            native_counts[w] += a.native_probe;
+            if (++counts[w] % 4 == 0) {
+                t.assert_equal("one native control in each width quartet", 1, native_counts[w]);
+                native_counts[w] = 0;
+            }
+        }
+    }
+
+}
+
 static void test_router_value(testing & t) {
     RouterValueTuner learner;
     RouterValueTuner::Values confidence{0.95f};
@@ -1163,6 +1305,8 @@ int main(int argc, char ** argv) {
 
     t.test("server_tokens", test_server_tokens);
     t.test("router_value", test_router_value);
+    t.test("router_budget", test_router_budget);
+    t.test("router_increment", test_router_increment);
     t.test("utf8",          test_utf8);
     t.test("sse",           test_sse);
     t.test("json_helpers",  test_json_helpers);
