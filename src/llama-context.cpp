@@ -5582,7 +5582,8 @@ int llama_context::router_decode(const llama_batch_ext & batch, uint32_t budget,
             if (ggml_backend_get_device(backend) != device) continue;
             auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
             if (ggml_backend_reg_get_proc_address(reg, "ggml_router_create")) {
-                router_backend_supported = ggml_backend_reg_get_proc_address(reg, "ggml_router_finish_curve") ? 3 :
+                router_backend_supported = ggml_backend_reg_get_proc_address(reg, "ggml_router_finish_longest") ? 4 :
+                        ggml_backend_reg_get_proc_address(reg, "ggml_router_finish_curve") ? 3 :
                         ggml_backend_reg_get_proc_address(reg, "ggml_router_finish_feedback") ? 2 : 1;
                 break;
             }
@@ -5590,7 +5591,8 @@ int llama_context::router_decode(const llama_batch_ext & batch, uint32_t budget,
     }
     if (!router_backend_supported ||
             (values && budget == GGML_ROUTER_PREFIX_FEEDBACK && router_backend_supported < 2) ||
-            (values && budget == GGML_ROUTER_PREFIX_CURVE && router_backend_supported < 3)) return native();
+            (values && budget == GGML_ROUTER_PREFIX_CURVE && router_backend_supported < 3) ||
+            (values && budget == GGML_ROUTER_PREFIX_LONGEST && router_backend_supported < 4)) return native();
     auto * idx = static_cast<llama_memory_hybrid_idx *>(memory.get())->get_mem_idx();
     if (!idx || idx->get_cells(0).seq_pos_get(0).empty() || idx->get_cells(0).seq_pos_get(0).begin()->second != 0) {
         return native();

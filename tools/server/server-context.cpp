@@ -1,5 +1,6 @@
 #include "server-router-budget.h"
 #include "server-router-increment.h"
+#include "server-router-tail.h"
 #include "server-router-tuner.h"
 #include "server-router-value.h"
 #include "server-context.h"
@@ -332,6 +333,7 @@ struct server_slot {
 
     // draft candidates per token in spec_draft; only draft-simple and draft-mtp fill it
     std::vector<std::vector<llama_token_data>> spec_draft_q;
+    server_router_tail router_tail;
     llama_tokens spec_prompt;
     std::vector<int32_t> spec_i_batch;
     common_prompt_checkpoint spec_ckpt;
@@ -466,6 +468,7 @@ struct server_slot {
         SLT_DBG(*this, "%s", "\n");
 
         spec_is_replay = false;
+        router_tail.clear();
         router_terminal = LLAMA_TOKEN_NULL;
         router_horizon.reset();
         router_previous_match = false;
@@ -1315,7 +1318,9 @@ private:
             router_joint = RouterHorizonTuner::enabled(router_live);
             router_curve_profile = router_live == "device-curve-profile" || router_live == "device-curve-profile-full";
             increment_imputed = router_live == "device-increment-imputed";
-            increment_experts = increment_imputed || router_live == "device-increment";
+            const bool longest = router_live == "device-anchor-longest";
+            if (longest) increment_tuner = RouterIncrementTuner(true);
+            increment_experts = longest || increment_imputed || router_live == "device-increment";
             increment_mode = increment_experts || router_live == "device-increment-confidence";
             router_budget_learning = router_live == "device-budget" || router_live == "device-budget-single";
             router_compare_previous = router_live == "device-extend" || router_live == "device-extend-confidence";
@@ -3955,7 +3960,7 @@ private:
 
                 int n_draft_max = slot.get_n_draft_max();
 
-                if (n_draft_max > 0) {
+                if (n_draft_max > 0 || !slot.router_tail.empty()) {
                     GGML_ASSERT(slot.can_speculate());
 
                     // stale candidates: a replay never reads them, a new draft refills them
@@ -3993,6 +3998,23 @@ private:
                             slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                         }
 
+                        if (!slot.router_tail.empty()) {
+                            // This sequence affected the previous routing decision.
+                            slot.router_tail.resume(slot.spec_draft, slot.spec_draft_q);
+                            if (router_log_cycles) SLT_INF(slot, "router_tail resumed=%zu\n", slot.spec_draft.size());
+                            slot.router_terminal = slot.router_tail.limit(slot.spec_draft, slot.spec_draft_q,
+                                    size_t(std::max(0, n_draft_max)) + 1);
+                            slot.router_start = 0;
+                            if (use_ckpt_tgt || (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS &&
+                                    slot.spec_draft.size() > llama_n_rs_seq(ctx_tgt))) {
+                                slot.spec_ckpt.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                            }
+                            if (ctx_dft && ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS &&
+                                    slot.spec_draft.size() > llama_n_rs_seq(ctx_dft)) {
+                                slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                            }
+                            return;
+                        }
                         slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
 
                         bool limit_draft_work = false;
@@ -4114,11 +4136,16 @@ private:
                             slot.router_curve_prob, increment_experts, true, increment_imputed);
                     const auto & plan = *slot.increment_plan;
                     if (plan.direct == 0) {
-                        slot.router_device_budget = plan.probe ? GGML_ROUTER_PREFIX_CURVE : GGML_ROUTER_PREFIX_LIMITS;
+                        slot.router_device_budget = plan.probe ? GGML_ROUTER_PREFIX_CURVE :
+                                plan.longest ? GGML_ROUTER_PREFIX_LONGEST : GGML_ROUTER_PREFIX_LIMITS;
                     } else if (plan.direct < plan.offered) {
-                        slot.router_terminal = draft[plan.direct-1];
-                        draft.resize(plan.direct-1);
-                        slot.spec_draft_q.resize(plan.direct);
+                        if (plan.longest) {
+                            slot.router_terminal = slot.router_tail.limit(draft, slot.spec_draft_q, plan.direct);
+                        } else {
+                            slot.router_terminal = draft[plan.direct-1];
+                            draft.resize(plan.direct-1);
+                            slot.spec_draft_q.resize(plan.direct);
+                        }
                     }
                 }
                 if (router_curve_profile && priceable) {
@@ -4971,7 +4998,7 @@ private:
                     !slot.spec_draft_q.empty() && slot.spec_draft.size()+1 == size_t(retained) &&
                     common_speculative_get_synth_probs(spec.get()).empty()) router_slot = &slot;
         }
-        const bool time_probe = slots.size() == 1 && slots.front().increment_plan && slots.front().increment_plan->probe;
+        const bool time_probe = !increment_tuner.uses_anchor_cost() && slots.size() == 1 && slots.front().increment_plan && slots.front().increment_plan->probe;
         server_slot * timed_slot = slots.size() == 1 && (slots.front().router_value || slots.front().router_curve_width || time_probe) && off == 0 &&
                 retained == batch.size() ? &slots.front() : nullptr;
         queue_tasks.yield_to_queue([&]() {
@@ -5048,10 +5075,14 @@ private:
         } else {
             if (router_slot && retained < batch.view.size()) {
                 auto & slot = *router_slot;
-                slot.router_terminal = slot.spec_draft.at(retained - 1);
                 slot.prompt.tokens.keep_first(slot.prompt.n_tokens() - (batch.view.size() - retained));
-                slot.spec_draft.resize(retained - 1);
-                slot.spec_draft_q.resize(retained);
+                if (slot.increment_plan && slot.increment_plan->longest) {
+                    slot.router_terminal = slot.router_tail.limit(slot.spec_draft, slot.spec_draft_q, retained);
+                } else {
+                    slot.router_terminal = slot.spec_draft.at(retained - 1);
+                    slot.spec_draft.resize(retained - 1);
+                    slot.spec_draft_q.resize(retained);
+                }
                 slot.spec_i_batch.resize(retained);
                 batch.truncate(retained);
                 batch.render(0, retained);
@@ -5269,8 +5300,11 @@ private:
                     accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
                 }
 
+                GGML_ASSERT(!accepted.empty());
+                if (terminal && !slot.router_tail.empty()) {
+                    slot.router_tail.finish(slot.router_terminal, n_draft + 1, accepted);
+                }
                 slot.router_terminal = LLAMA_TOKEN_NULL;
-                GGML_ASSERT(accepted.size() >= 1);
 
                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
 

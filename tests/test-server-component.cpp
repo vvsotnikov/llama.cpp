@@ -9,6 +9,7 @@
 #include "../tools/server/server-router-value.h"
 #include "../tools/server/server-router-budget.h"
 #include "../tools/server/server-router-increment.h"
+#include "../tools/server/server-router-tail.h"
 
 #include <algorithm>
 #include <cmath>
@@ -1117,7 +1118,80 @@ static void test_router_budget(testing & t) {
     }
 }
 
+static void test_router_tail(testing & t) {
+    // When q == p every proposal accepts. Only the second token determines
+    // whether the longest affordable width is one or three.
+    unsigned ones = 0;
+    for (llama_token first : {0, 1}) {
+        for (llama_token second : {0, 1}) {
+            server_router_tail tail;
+            server_router_tail::tokens_type draft{first, second};
+            server_router_tail::probabilities_type q{{{first, 0, .5f}}, {{second, 0, .5f}}};
+            const auto terminal = tail.limit(draft, q, second ? 3 : 1);
+            if (terminal != LLAMA_TOKEN_NULL) {
+                t.assert_equal("original first terminal", first, terminal);
+                t.assert_equal("terminal distribution retained", size_t(1), q.size());
+                tail.finish(terminal, 1, {first});
+                q.clear();
+                tail.resume(draft, q);
+                t.assert_equal("second proposal's probability", .5f, q.at(0).at(0).p);
+                t.assert_equal("second proposal's identity", second, q.at(0).at(0).id);
+            }
+            ones += draft.back() == 1;
+            t.assert_true("no stale tail", tail.empty());
+        }
+    }
+    t.assert_equal("second output keeps target marginal", 2u, ones);
+    for (const auto & accepted : {server_router_tail::tokens_type{3}, {1, 3}, {1, 2}}) {
+        server_router_tail tail;
+        server_router_tail::tokens_type draft{1, 2, 4};
+        server_router_tail::probabilities_type q(3);
+        auto terminal = tail.limit(draft, q, 2);
+        tail.finish(terminal, 2, accepted);
+        t.assert_equal("only a fully accepted prefix can reuse its tail", accepted.back() != 2, tail.empty());
+        tail.clear();
+        t.assert_true("release clears pending tokens", tail.empty());
+    }
+}
+
 static void test_router_increment(testing & t) {
+    RouterIncrementTuner::Plan longest{};
+    longest.offered = 5;
+    longest.bounds.fill(-1);
+    longest.bounds[3] = 24;
+    t.assert_equal("later guaranteed prefix bypasses earlier expensive widths", 4, longest.certain_longest_width());
+    longest.bounds[4] = 31;
+    t.assert_equal("a longer uncertain prefix needs the router", 0, longest.certain_longest_width());
+    longest.bounds[4] = 32;
+    t.assert_equal("inclusive worst-case bound bypasses the router", 5, longest.certain_longest_width());
+    longest.bounds.fill(-1);
+    t.assert_equal("all prefixes expensive selects anchor", 1, longest.certain_longest_width());
+
+    RouterIncrementTuner anchor_tuner(true);
+    const RouterIncrementTuner::Probs confident{.9f, .9f, .9f};
+    for (uint32_t kv : {2048u, 8192u}) {
+        for (int i = 0; i < 768; ++i) {
+            // Complete factorial of the independent assignment and expert count.
+            // Half of the assignments are full and the rest are uniform.
+            const int width = std::min(4, 1 + i % 6);
+            const int added = 1 + i / 6 % 8;
+            const double times[] = {4000, 30000, 3800, kv == 2048 ? 24000. : 100000.};
+            auto probe = anchor_tuner.choose(kv, 4, 4, confident, true, false);
+            probe.probe = width;
+            anchor_tuner.observe(probe, width, added * 0x111, width, width,
+                    times[width-1] + 300.*added*(width-1), true);
+        }
+        const auto plan = anchor_tuner.choose(kv, 4, 4, confident, true, false);
+        t.assert_true("longest mode fits its occupied KV bucket", plan.longest);
+        t.assert_true("a later width recovers after an unaffordable row", plan.bounds[1] < 0 && plan.bounds[2] >= 16);
+        if (kv == 2048) {
+            t.assert_true("actual expert overlap determines the final width", plan.bounds[3] > 0 && plan.bounds[3] < 24);
+            t.assert_equal("ambiguous longest width consults the device", 0, plan.direct);
+        } else {
+            t.assert_equal("known shorter width uses the native verifier", 3, plan.direct);
+        }
+    }
+
     RouterIncrementTuner::Probs q{.6f};
     for (bool shared_cost : {false, true}) {
         RouterIncrementTuner learner;
@@ -1306,6 +1380,7 @@ int main(int argc, char ** argv) {
     t.test("server_tokens", test_server_tokens);
     t.test("router_value", test_router_value);
     t.test("router_budget", test_router_budget);
+    t.test("router_tail", test_router_tail);
     t.test("router_increment", test_router_increment);
     t.test("utf8",          test_utf8);
     t.test("sse",           test_sse);

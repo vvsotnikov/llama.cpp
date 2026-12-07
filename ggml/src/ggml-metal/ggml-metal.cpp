@@ -1064,7 +1064,7 @@ static ggml_router_bank * ggml_backend_metal_router_create(ggml_backend_t backen
 static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     if (strcmp(name, "ggml_router_create") == 0) return (void *) ggml_backend_metal_router_create;
     if (strcmp(name, "ggml_router_execute") == 0) return (void *) ggml_metal_router_execute;
-    if (strcmp(name, "ggml_router_finish") == 0 || strcmp(name, "ggml_router_finish_feedback") == 0 || strcmp(name, "ggml_router_finish_curve") == 0) return (void *) ggml_metal_router_finish;
+    if (strcmp(name, "ggml_router_finish") == 0 || strcmp(name, "ggml_router_finish_feedback") == 0 || strcmp(name, "ggml_router_finish_curve") == 0 || strcmp(name, "ggml_router_finish_longest") == 0) return (void *) ggml_metal_router_finish;
     if (strcmp(name, "ggml_router_destroy") == 0) return (void *) ggml_metal_router_destroy;
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_metal_get_features;

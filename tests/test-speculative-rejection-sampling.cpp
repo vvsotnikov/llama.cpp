@@ -1,3 +1,4 @@
+#include "../tools/server/server-router-tail.h"
 #include "sampling.h"
 #include "llama.h"
 #include "common.h"
@@ -99,6 +100,40 @@ static int test_speculative_rejection_sampling(common_params & params, int n_tri
                 draft_tok = e.id;
                 break;
             }
+        }
+
+        // A later expert overlap can reopen a prefix. Both partitions must
+        // produce the full verifier's sequence, including the bonus / residual.
+        std::discrete_distribution<size_t> draw_second(q.size(), 0, q.size(),
+                [&](double x) { return q[size_t(x)].p; });
+        const llama_token second = q[draw_second(rng)].id;
+        llama_tokens original{draft_tok, second};
+        std::vector<std::vector<llama_token_data>> distributions{q, q};
+        common_sampler_ptr full_sampler(common_sampler_clone(smpl_verify.get()));
+        common_sampler_ptr split_sampler(common_sampler_clone(smpl_verify.get()));
+        const auto whole = common_sampler_sample_and_accept_n_rejection(full_sampler.get(), ctx_tgt,
+                {-1, -1, -1}, original, distributions, false);
+        server_router_tail tail;
+        const auto last = tail.limit(original, distributions, second % 2 ? 3 : 1);
+        llama_tokens split;
+        if (last == LLAMA_TOKEN_NULL) {
+            split = common_sampler_sample_and_accept_n_rejection(split_sampler.get(), ctx_tgt,
+                    {-1, -1, -1}, original, distributions, false);
+        } else {
+            split = common_sampler_sample_and_accept_n_rejection(split_sampler.get(), ctx_tgt,
+                    {-1}, {last}, distributions, false, true);
+            tail.finish(last, 1, split);
+            if (!tail.empty()) {
+                distributions.clear();
+                tail.resume(original, distributions);
+                const auto suffix = common_sampler_sample_and_accept_n_rejection(split_sampler.get(), ctx_tgt,
+                        {-1, -1}, original, distributions, false);
+                split.insert(split.end(), suffix.begin(), suffix.end());
+            }
+        }
+        if (split != whole) {
+            LOG_ERR("routed prefix and carried tail differ from full verification at trial %d\n", trial);
+            return 1;
         }
 
         // Both indices reuse the prompt's last output logits. The second entry

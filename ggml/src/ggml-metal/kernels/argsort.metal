@@ -645,6 +645,10 @@ kernel void kernel_qwen4_router_prefix(
             extra = cost;
             continue;
         }
+        if (p.budget == 0xfffffffau) {
+            if (float(cost) <= p.values[r]) { keep = r + 1; extra = cost; }
+            continue;
+        }
         const uint charged = p.budget == 0xfffffffdu ? cost - extra : cost;
         if (p.budget != 0xffffffffu && (p.budget >= 0xfffffffdu ? float(charged) > p.values[r] : cost > hard_limit)) {
             next_cost = cost;

@@ -11,6 +11,8 @@
 // Both randomized arms observe the same candidate prefix's union, including on the shorter arm.
 class RouterIncrementTuner {
 public:
+    explicit RouterIncrementTuner(bool use_anchor_cost = false) : anchor_cost(use_anchor_cost) {}
+    bool uses_anchor_cost() const { return anchor_cost; }
     using Probs = std::array<float, 7>;
     using Bounds = std::array<float, 8>;
     struct Plan {
@@ -23,6 +25,16 @@ public:
         Bounds bounds{};
         bool native_probe = false;
         double dispatch_us = 0;
+        bool longest = false;
+
+        // Only the latest possibly affordable prefix can be a guaranteed choice.
+        // Earlier failures do not rule out a later affordable verification width.
+        int certain_longest_width() const {
+            for (int j = offered - 1; j > 0; --j) {
+                if (bounds[j] >= 0) return bounds[j] >= 8*j ? j + 1 : 0;
+            }
+            return 1;
+        }
     };
 
     Plan choose(uint32_t kv, int horizon, int offered, const Probs & q, bool experts, bool explore = true, bool impute = false) {
@@ -50,13 +62,15 @@ public:
             // Within every four independent assignments of a width, use the
             // native verifier for one randomly selected control. Select against
             // the pre-draft horizon so an early end cannot change earlier rows.
-            auto & order = cell.route_order[assigned-1];
-            const unsigned position = order.draws++ % 4;
-            if (position == 0) order.native_at = std::uniform_int_distribution<unsigned>(0,3)(path_rng);
-            plan.native_probe = position == order.native_at;
-            if (plan.native_probe) {
-                plan.direct = plan.probe;
-                return plan;
+            if (!anchor_cost) {
+                auto & order = cell.route_order[assigned-1];
+                const unsigned position = order.draws++ % 4;
+                if (position == 0) order.native_at = std::uniform_int_distribution<unsigned>(0,3)(path_rng);
+                plan.native_probe = position == order.native_at;
+                if (plan.native_probe) {
+                    plan.direct = plan.probe;
+                    return plan;
+                }
             }
             plan.bounds.fill(56);
             if (plan.probe < offered) plan.bounds[plan.probe] = -1;
@@ -64,6 +78,10 @@ public:
             return plan;
         }
         if (!cell.fitted) return plan;
+        if (anchor_cost) {
+            cell.choose_longest(plan);
+            return plan;
+        }
         plan.bounds.fill(56);
         double reach = 1;
         for (int j = 1; j < offered; ++j) {
@@ -115,6 +133,7 @@ public:
             const int added = (packed >> (4*(j-1))) & 15;
             if (added > 8 || !(plan.q[j-1] > 0 && plan.q[j-1] <= 1)) return;
         }
+        if (anchor_cost) cell.observe_anchor(plan, physical, packed, cycle_us);
         if (target_us > 0) cell.routed_time[physical-1].add(0, target_us);
         ++cell.usable_probes;
         for (int j = 1; j < plan.offered; ++j) {
@@ -137,7 +156,10 @@ public:
         }
         cell.time += cycle_us;
         cell.tokens += emitted;
-        if (++cell.probes % 16 == 0) cell.fit(plan.offered, experts);
+        if (++cell.probes % 16 == 0) {
+            if (anchor_cost) cell.fit_anchor(plan.offered);
+            else cell.fit(plan.offered, experts);
+        }
     }
 
 private:
@@ -235,6 +257,57 @@ private:
         unsigned retry_delay = 32;
         bool fitted = false;
         double tokens = 0, time = 0, rate = 0;
+        std::array<Moments, 8> width_price{}, width_cost{};
+        double expert_us = 0;
+
+        void observe_anchor(const Plan & plan, int physical, int packed, double cycle_us) {
+            int cumulative = 0, selected = 0;
+            double expected = 0;
+            // Center demand on this offer's randomized assignment distribution.
+            for (int j = 1; j < plan.offered; ++j) {
+                cumulative += (packed >> (4*(j-1))) & 15;
+                if (j+1 == physical) selected = cumulative;
+                expected += cumulative * (j+1 == plan.offered ? .5 : .5/(plan.offered-1));
+            }
+            width_price[physical-1].add(selected-expected, cycle_us);
+            width_cost[physical-1].add(selected, cycle_us);
+        }
+
+        void fit_anchor(int offered) {
+            double xx = 0, xy = 0, yy = 0;
+            unsigned samples = 0;
+            for (int j = 0; j < offered; ++j) {
+                const auto & m = width_price[j];
+                if (m.n < 3) return;
+                xx += m.xx;
+                xy += m.xy;
+                yy += m.yy;
+                samples += m.n;
+            }
+            const double slope = xx > 0 ? xy/xx : 0;
+            const double se = xx > 0 ? std::sqrt(std::max(0., yy-xy*slope)/((samples-offered-1)*xx)) : HUGE_VAL;
+            expert_us = std::max(0., slope-1.64*se);
+            rate = tokens/time;
+            fitted = true;
+        }
+
+        void choose_longest(Plan & plan) const {
+            plan.longest = true;
+            plan.bounds.fill(56);
+            double reach = 1, expected_tokens = 0;
+            for (int j = 1; j < plan.offered; ++j) {
+                const float q = plan.q[j-1];
+                if (!(q > 0 && q <= 1)) break;
+                reach *= stages[j].acceptance(prob_bin(q));
+                expected_tokens += reach;
+                const auto & width = width_cost[j];
+                const double base_us = width.y-width_cost[0].y-expert_us*width.x;
+                const double margin_us = expected_tokens/rate-base_us;
+                plan.bounds[j] = expert_us > 0 ? float(margin_us/expert_us) : (margin_us >= 0 ? 56.f : -1.f);
+            }
+            plan.direct = plan.certain_longest_width();
+        }
+
         void fit(int offered, bool experts) {
             for (int j = 1; j < offered; ++j) {
                 if (std::min(stages[j].shorter.n, stages[j].longer.n) < 3) return;
@@ -282,6 +355,7 @@ private:
             fitted = true;
         }
     };
+    bool anchor_cost;
     std::unordered_map<uint64_t, Cell> cells;
     std::mt19937 rng{39971}, path_rng{125159};
 };

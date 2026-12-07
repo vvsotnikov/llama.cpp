@@ -4900,7 +4900,7 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_router_create") == 0 || strcmp(name, "ggml_router_create_sparse") == 0) return (void *) ggml_cuda_router_create;
     if (strcmp(name, "ggml_router_extend") == 0) return (void *) ggml_cuda_router_extend;
     if (strcmp(name, "ggml_router_execute") == 0) return (void *) ggml_cuda_router_execute;
-    if (strcmp(name, "ggml_router_finish") == 0 || strcmp(name, "ggml_router_finish_feedback") == 0 || strcmp(name, "ggml_router_finish_curve") == 0) return (void *) ggml_cuda_router_finish;
+    if (strcmp(name, "ggml_router_finish") == 0 || strcmp(name, "ggml_router_finish_feedback") == 0 || strcmp(name, "ggml_router_finish_curve") == 0 || strcmp(name, "ggml_router_finish_longest") == 0) return (void *) ggml_cuda_router_finish;
     if (strcmp(name, "ggml_router_destroy") == 0) return (void *) ggml_cuda_router_destroy;
     if (strcmp(name, "ggml_cuda_router_launch") == 0) {
         return (void *) ggml_cuda_router_launch;

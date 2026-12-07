@@ -479,7 +479,8 @@ static __global__ void topk_moe_prefix_cuda(const float * logits, float * weight
     const bool compare_values = with_values && limit == UINT32_MAX;
     const bool prefix_limits = with_values && limit >= GGML_ROUTER_PREFIX_EXTENSION;
     const bool extension = with_values && limit == GGML_ROUTER_PREFIX_EXTENSION;
-    int keep = compare_values ? 1 : n_rows;
+    const bool longest = with_values && limit == GGML_ROUTER_PREFIX_LONGEST;
+    int keep = compare_values || longest ? 1 : n_rows;
     unsigned cost = 0, packed_curve = 0;
     float best = compare_values ? values[0] : 0.0f;
     for (int row = 1; row < n_rows; ++row) {
@@ -491,6 +492,8 @@ static __global__ void topk_moe_prefix_cuda(const float * logits, float * weight
             packed_curve |= (extra - cost) << (4 * (row - 1));
             if (keep == n_rows && float(extra) > values[row]) keep = row;
             cost = extra;
+        } else if (longest) {
+            if (float(extra) <= values[row]) { keep = row + 1; cost = extra; }
         } else if (compare_values) {
             const float net = values[row] - extra;
             if (net > best) {

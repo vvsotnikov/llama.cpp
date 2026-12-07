@@ -560,6 +560,13 @@ recurrent inputs. The retained row count includes the anchor. When a cut discard
 proposal's input row, the sampler can still check that proposal with its parent's logits
 and draft probability. The resulting token becomes the next anchor.
 
+For the longest-prefix mode, the server prices each physical width separately.
+Random width assignments measure the cost of the cumulative union of additional
+experts. The server combines that price with the observed acceptance at each
+draft position. When a cut depends on a later proposal and the target accepts
+through the cut, the next verification reuses the remaining tokens and their
+original proposal distributions. A rejection invalidates the remaining tail.
+
 Set `LLAMA_SPEC_ROUTER_LIVE` on a server with `-np 1` and `--spec-type draft-mtp` or
 `--spec-type draft-dflash2`. Leave it unset for native verification.
 
@@ -568,6 +575,7 @@ Set `LLAMA_SPEC_ROUTER_LIVE` on a server with `-np 1` and `--spec-type draft-mtp
 | `device=N` | Counts the cumulative union beyond the anchor on the GPU and tail-launches the longest affordable prefix. A fixed budget can be checked against `cumulative=N` using the same sampler and input. |
 | `device-budget` | Holds the real draft horizon fixed. After drafting, learns a cumulative expert budget from the observed committed tokens and elapsed cycle time. Budgets giving the same physical prefix share an observation. |
 | `device-budget-single` | Uses the same exploration distribution, graph and timing, and credits only the selected integer budget. |
+| `device-anchor-longest` | Calibrates on this device and occupied KV bucket. At the first target router, chooses the longest prefix whose expected extra committed tokens cover its estimated cost over the anchor alone. Later widths can still qualify after an earlier width exceeds its budget. |
 | `device-increment` | Learns the difference in elapsed cycle time between adjacent physical widths on this device. Both widths are priced against the candidate's cumulative expert union beyond the anchor. |
 | `device-increment-imputed` | Fits the same incremental cost, acceptance and dispatch overhead. For serving decisions it substitutes the confidence-conditioned mean cumulative union at each prefix. |
 | `device-increment-confidence` | Uses the same online width calibration and acceptance estimates and treats incremental time as independent of the union. |

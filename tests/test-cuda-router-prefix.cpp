@@ -31,6 +31,13 @@ int main() {
     check(ggml_router_first_width(8, 8, 0, bounds.data()) == 1, "value scoring can choose the anchor");
     check(ggml_router_first_width(8, 8, 38, nullptr) == 5, "hard cumulative budget");
 
+    bounds = {0, -1, 16, -1, 32, -1, 47, -1};
+    check(ggml_router_first_width(8, 8, GGML_ROUTER_PREFIX_LONGEST, bounds.data()) == 5,
+          "later guaranteed width bounds the graph bank");
+    bounds[4] = -1;
+    check(ggml_router_first_width(8, 8, GGML_ROUTER_PREFIX_LONGEST, bounds.data()) == 3,
+          "an ambiguous late width cannot remove the lower suffix");
+
     // Forced full and one-short calibration use exactly the same sparse graph bounds as the live policy.
     for (int n = 2; n <= 8; ++n) {
         float limits[8] = {};
@@ -293,6 +300,27 @@ int main() {
         cuda_check(cudaStreamSynchronize(stream));
         check(result[1] == uint32_t(width) && data.cost == 0x1010u, "incorrect full prefix curve");
         for (int j = 1; j <= rows; ++j) check(result[j+1] == (j == width ? uint32_t(width) : 0), "wrong curve suffix");
+    }
+    constexpr uint32_t known_costs[] = {0, 0, 1, 1, 2};
+    for (unsigned mask = 0; mask < (1u << (rows-1)); ++mask) {
+        scores data{};
+        std::array<uint32_t, rows+2> result{};
+        result[0] = GGML_ROUTER_PREFIX_LONGEST;
+        int expected = 1;
+        for (int j=1; j<rows; ++j) {
+            const bool affordable = (mask & (1u << (j-1))) != 0;
+            data.value[j] = float(known_costs[j]) - (affordable ? 0.f : 1.f);
+            if (affordable) expected = j+1;
+        }
+        cuda_check(cudaMemcpyAsync(gpu, &input, sizeof(input), cudaMemcpyHostToDevice, stream));
+        cuda_check(cudaMemcpyAsync(device, result.data(), sizeof(result), cudaMemcpyHostToDevice, stream));
+        cuda_check(cudaMemcpyAsync(scored, &data, sizeof(data), cudaMemcpyHostToDevice, stream));
+        cuda_check(cudaGraphLaunch(value_exec, stream));
+        cuda_check(cudaMemcpyAsync(result.data(), device, sizeof(result), cudaMemcpyDeviceToHost, stream));
+        cuda_check(cudaMemcpyAsync(&data, scored, sizeof(data), cudaMemcpyDeviceToHost, stream));
+        cuda_check(cudaStreamSynchronize(stream));
+        check(result[1] == uint32_t(expected) && data.cost == known_costs[expected-1], "incorrect longest affordable prefix");
+        for (int j=1; j<=rows; ++j) check(result[j+1] == (j == expected ? uint32_t(expected) : 0), "wrong longest suffix executed");
     }
     destroy(value_plan);
     cuda_check(cudaFree(scored));
